@@ -1,0 +1,10 @@
+/target/
+/workspace/
+/output/
+/*.exe
+/hbx-packer-config.json
+*.keystore
+*.jks
+*.apk
+.DS_Store
+Thumbs.db
