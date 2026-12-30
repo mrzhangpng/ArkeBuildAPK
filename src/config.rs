@@ -226,7 +226,7 @@ impl ManifestInfo {
 
         if !info.app_id.is_empty() {
             let suffix = info.app_id.trim_start_matches("__UNI__");
-            info.default_package_name = format!("uni.app.UNI{suffix}");
+            info.default_package_name = format!("uni.UNI{suffix}");
         }
 
         info.has_existing_dist = project_dir
@@ -487,7 +487,7 @@ pub struct ProjectProfile {
     pub name: String,
     /// uni-app / unibest 项目目录（自动读取 manifest.json）
     pub project_dir: String,
-    /// Android 包名 (如 uni.app.UNI3042F00)
+    /// Android 包名 (如 uni.UNI3042F00)
     pub package_name: String,
     /// DCloud 离线打包 AppKey
     pub dcloud_appkey: String,

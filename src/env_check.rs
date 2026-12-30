@@ -328,18 +328,30 @@ pub fn init_template_from_offline_sdk(
     ));
     copy_dir_recursive(&source_project, target_template_dir)?;
 
-    // 若离线 SDK 根目录有 SDK/libs 下的 .aar / .jar，检查是否需要补全到模板模块 libs/
+    // 若离线 SDK 根目录有 SDK/libs 下的 .aar / .jar，补全模板模块依赖并配置常用核心模块
     if let Some(app_module) = find_app_module_dir(target_template_dir) {
+        // 清理官方模板自带示例工程资源（如 __UNI__A / __UNI__B）
+        let sample_apps = app_module.join("src").join("main").join("assets").join("apps");
+        if sample_apps.is_dir() {
+            if let Ok(entries) = fs::read_dir(&sample_apps) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+
         let target_libs = app_module.join("libs");
         let sdk_libs = find_sdk_libs_dir(offline_sdk_dir);
         if let Some(src_libs) = sdk_libs {
-            let need_copy = !target_libs.exists()
-                || fs::read_dir(&target_libs)
-                    .map(|mut d| d.next().is_none())
-                    .unwrap_or(true);
-            if need_copy {
-                fs::create_dir_all(&target_libs)?;
-                let mut copied = 0usize;
+            fs::create_dir_all(&target_libs)?;
+            let libs_empty = fs::read_dir(&target_libs)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true);
+            let mut copied = 0usize;
+            if libs_empty {
                 for entry in fs::read_dir(&src_libs)? {
                     let entry = entry?;
                     let p = entry.path();
@@ -357,8 +369,60 @@ pub fn init_template_from_offline_sdk(
                         }
                     }
                 }
-                if copied > 0 {
-                    log(format!("已自动补全 {copied} 个离线 SDK 依赖库 (.aar/.jar)"));
+            } else {
+                // HBuilder-Integrate-AS (simpleDemo) 默认只带 5 个基础 AAR，按需补全常用核心模块
+                for aar in [
+                    "Bluetooth-release.aar",
+                    "fingerprint-release.aar",
+                    "install-apk-release.aar",
+                ] {
+                    let src = src_libs.join(aar);
+                    let dest = target_libs.join(aar);
+                    if src.is_file() && !dest.exists() {
+                        fs::copy(&src, &dest)?;
+                        copied += 1;
+                    }
+                }
+            }
+            if copied > 0 {
+                log(format!("已自动补全 {copied} 个离线 SDK 依赖库 (.aar/.jar)"));
+            }
+        }
+
+        // 确保 dcloud_properties.xml 注册常用核心模块（蓝牙、指纹）
+        let props_xml = app_module
+            .join("src")
+            .join("main")
+            .join("assets")
+            .join("data")
+            .join("dcloud_properties.xml");
+        if props_xml.is_file() {
+            if let Ok(mut xml) = fs::read_to_string(&props_xml) {
+                let mut additions = String::new();
+                if !xml.contains("FingerPrintsImpl") {
+                    additions.push_str("\t\t<feature name=\"Fingerprint\" value=\"io.dcloud.feature.fingerprint.FingerPrintsImpl\"/>\n");
+                }
+                if !xml.contains("BluetoothFeature") {
+                    additions.push_str("\t\t<feature name=\"Bluetooth\" value=\"io.dcloud.feature.bluetooth.BluetoothFeature\"/>\n");
+                }
+                if !additions.is_empty() && xml.contains("</features>") {
+                    xml = xml.replace("</features>", &format!("{additions}\t</features>"));
+                    let _ = fs::write(&props_xml, xml);
+                    log("已自动补全 dcloud_properties.xml 核心模块配置 (Fingerprint / Bluetooth)".to_string());
+                }
+            }
+        }
+
+        // 确保 build.gradle 忽略 Release Lint 中断
+        let app_gradle = app_module.join("build.gradle");
+        if app_gradle.is_file() {
+            if let Ok(text) = fs::read_to_string(&app_gradle) {
+                if !text.contains("checkReleaseBuilds") && text.contains("aaptOptions {") {
+                    let updated = text.replace(
+                        "aaptOptions {",
+                        "lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n    aaptOptions {",
+                    );
+                    let _ = fs::write(&app_gradle, updated);
                 }
             }
         }
@@ -390,28 +454,51 @@ fn find_hbuilder_template_in_sdk(root: &Path) -> Option<PathBuf> {
     if is_valid_android_template(root) {
         return Some(root.to_path_buf());
     }
-    let direct_names = ["HBuilder-Integrate-AS", "HBuilder-HelloUniApp"];
-    for name in direct_names {
-        let p = root.join(name);
-        if is_valid_android_template(&p) {
-            return Some(p);
-        }
-    }
-    // 最多向下查找 3 层
+
+    // 递归最多向下查找 3 层，并按优先级挑选（严格优先干净的 HBuilder-Integrate-AS，避免按字母序误选 HBuilder-HelloUniApp）
+    let mut candidates: Vec<(u8, usize, PathBuf)> = Vec::new();
     for entry in WalkDir::new(root).max_depth(3).into_iter().flatten() {
         let p = entry.path();
-        if p.is_dir() && is_valid_android_template(p) {
-            return Some(p.to_path_buf());
+        if !p.is_dir() || !is_valid_android_template(p) {
+            continue;
         }
+        let dir_name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let priority = if dir_name.eq_ignore_ascii_case("HBuilder-Integrate-AS") {
+            0
+        } else if p.join("simpleDemo").join("build.gradle").exists() {
+            1
+        } else if dir_name.eq_ignore_ascii_case("HBuilder-HelloUniApp") {
+            2
+        } else {
+            3
+        };
+        candidates.push((priority, entry.depth(), p.to_path_buf()));
     }
-    None
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    candidates.into_iter().next().map(|(_, _, p)| p)
 }
 
 fn find_sdk_libs_dir(root: &Path) -> Option<PathBuf> {
-    let candidates = [root.join("SDK").join("libs"), root.join("libs")];
-    for c in candidates {
+    for c in [root.join("SDK").join("libs"), root.join("libs")] {
         if c.exists() && c.is_dir() {
             return Some(c);
+        }
+    }
+    for entry in WalkDir::new(root).max_depth(3).into_iter().flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("libs"))
+            && p.parent()
+                .and_then(|par| par.file_name())
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("SDK"))
+        {
+            return Some(p.to_path_buf());
         }
     }
     None
@@ -442,4 +529,41 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_hbuilder_integrate_as_over_hello_uniapp_when_nested() {
+        let root = std::env::temp_dir().join(format!(
+            "hbx_env_check_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let nested = root.join("Android-SDK@5.39.82703_20261209");
+        let hello = nested.join("HBuilder-HelloUniApp");
+        let integrate = nested.join("HBuilder-Integrate-AS");
+        let sdk_libs = nested.join("SDK").join("libs");
+
+        fs::create_dir_all(hello.join("app")).unwrap();
+        fs::write(hello.join("build.gradle"), "").unwrap();
+        fs::write(hello.join("app").join("build.gradle"), "").unwrap();
+
+        fs::create_dir_all(integrate.join("simpleDemo")).unwrap();
+        fs::write(integrate.join("build.gradle"), "").unwrap();
+        fs::write(integrate.join("simpleDemo").join("build.gradle"), "").unwrap();
+
+        fs::create_dir_all(&sdk_libs).unwrap();
+
+        let picked = find_hbuilder_template_in_sdk(&root).unwrap();
+        assert_eq!(picked, integrate);
+
+        let libs = find_sdk_libs_dir(&root).unwrap();
+        assert_eq!(libs, sdk_libs);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

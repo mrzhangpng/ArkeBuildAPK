@@ -270,6 +270,9 @@ pub fn run_pack(
     let template_dir = PathBuf::from(global.template_project_path.trim());
     let app_module_early = find_app_module_dir(&template_dir);
 
+    let use_custom_signing = profile.signing.cert_mode == CertMode::CustomKeystore
+        && (is_release || !profile.signing.keystore_path.trim().is_empty());
+
     if action == PackAction::BuildApk {
         let manifest_xml_early = app_module_early
             .as_ref()
@@ -282,7 +285,7 @@ pub fn run_pack(
         if env.sdk_path.is_none() {
             bail!("未检测到 Android SDK，无法执行 Gradle 编译");
         }
-        if is_release {
+        if is_release || use_custom_signing {
             validate_signing(&profile.signing)?;
             verify_keystore_signing(env, &profile.signing, &mut log)?;
         }
@@ -413,6 +416,7 @@ pub fn run_pack(
     let build_gradle = app_module.join("build.gradle");
     let old_namespace = read_gradle_namespace(&build_gradle);
     let mut old_packages: Vec<String> = vec![
+        "com.android.simple".to_string(),
         "com.android.HelloH5".to_string(),
         "com.HBuilder.integrate".to_string(),
     ];
@@ -430,11 +434,11 @@ pub fn run_pack(
         &version_code,
         profile.abi_preset,
         &profile.signing,
-        is_release,
+        use_custom_signing,
         &mut log,
     )?;
 
-    // 10. 更新 AndroidManifest.xml (dcloud_appkey + 包名/旧包名权限/版本号) 与 Java wxapi 包路径
+    // 10. 更新 AndroidManifest.xml (dcloud_appkey + 包名/旧包名权限/版本号 + 正式包移除 debuggable) 与 Java wxapi 包路径
     let manifest_xml = app_module.join("src").join("main").join("AndroidManifest.xml");
     if !profile.dcloud_appkey.trim().is_empty() {
         update_manifest_appkey(&manifest_xml, profile.dcloud_appkey.trim())?;
@@ -449,6 +453,7 @@ pub fn run_pack(
         &version_name,
         &version_code,
         &old_pkg_refs,
+        is_release,
     )? {
         log(format!(
             "已同步更新 AndroidManifest.xml 中的包名与版本配置 -> {package_name}"
@@ -495,7 +500,7 @@ pub fn run_pack(
         } else if let Some(best) = &manifest.best_icon_path {
             Some(best.clone())
         } else {
-            ["drawable-xxxhdpi", "drawable-xxhdpi", "drawable-xhdpi"]
+            ["drawable-xxxhdpi", "drawable-xxhdpi", "drawable-xhdpi", "drawable"]
                 .iter()
                 .map(|d| {
                     app_module
@@ -1064,6 +1069,7 @@ fn update_manifest_metadata(
     version_name: &str,
     version_code: &str,
     old_packages: &[&str],
+    strip_debuggable: bool,
 ) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
@@ -1091,6 +1097,14 @@ fn update_manifest_metadata(
         updated = re_manifest_vn
             .replace(&updated, format!("${{1}}{version_name}${{2}}"))
             .to_string();
+    }
+
+    // 3. 正式包移除演示模板中残留的 android:debuggable="true"，避免触发安全或签名校验异常
+    if strip_debuggable {
+        let re_debuggable = Regex::new(r#"[ \t]*\r?\n?[ \t]*android:debuggable\s*=\s*"true""#)?;
+        if re_debuggable.is_match(&updated) {
+            updated = re_debuggable.replace_all(&updated, "").to_string();
+        }
     }
 
     // 3. 替换模板遗留包名（如 com.HBuilder.integrate / com.android.HelloH5 / 上一次打包的旧包名）
@@ -1332,6 +1346,13 @@ fn update_build_gradle(
         abi_list.join(", ")
     ));
 
+    if !content.contains("checkReleaseBuilds") && content.contains("aaptOptions {") {
+        content = content.replace(
+            "aaptOptions {",
+            "lintOptions {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n    aaptOptions {",
+        );
+    }
+
     let marker_start = "// >>> HBX_PACKER_SIGNING_START";
     let marker_end = "// <<< HBX_PACKER_SIGNING_END";
     if let (Some(s), Some(e)) = (content.find(marker_start), content.find(marker_end)) {
@@ -1366,6 +1387,9 @@ android {{
         }}
     }}
     buildTypes {{
+        debug {{
+            signingConfig signingConfigs.hbxPackerRelease
+        }}
         release {{
             signingConfig signingConfigs.hbxPackerRelease
         }}
@@ -1375,7 +1399,7 @@ android {{
 "#
         );
         content.push_str(&signing_snippet);
-        log("已注入 Release 签名配置到 build.gradle".to_string());
+        log("已注入自有签名配置到 build.gradle (debug / release 统一签名)".to_string());
     }
 
     fs::write(path, content)?;
@@ -1413,6 +1437,26 @@ fn replace_app_icons_from_manifest(
         }
     }
 
+    // 同时覆盖默认 res/drawable/icon.png 和 push.png（适配 HBuilder-Integrate-AS / simpleDemo 模板）
+    let best_icon = ["xxxhdpi", "xxhdpi", "xhdpi", "hdpi", "mdpi"]
+        .iter()
+        .find_map(|pref| {
+            icons
+                .iter()
+                .find(|(d, _)| d.eq_ignore_ascii_case(pref))
+                .map(|(_, p)| p)
+        })
+        .or_else(|| icons.first().map(|(_, p)| p));
+    if let Some(src) = best_icon {
+        let default_drawable = res_dir.join("drawable");
+        fs::create_dir_all(&default_drawable)?;
+        for target_name in ["icon.png", "push.png"] {
+            let target = default_drawable.join(target_name);
+            fs::copy(src, &target)?;
+            replaced += 1;
+        }
+    }
+
     if replaced > 0 {
         log(format!("已从 manifest.json 自动同步 {replaced} 处应用图标"));
     }
@@ -1429,6 +1473,7 @@ fn replace_app_icons_from_single(
     let res_dir = app_module.join("src").join("main").join("res");
 
     let densities = [
+        ("drawable", 192u32),
         ("drawable-mdpi", 48u32),
         ("drawable-hdpi", 72),
         ("drawable-xhdpi", 96),
@@ -1691,7 +1736,7 @@ mod tests {
         let manifest_xml = app_module.join("src").join("main").join("AndroidManifest.xml");
         fs::write(
             &manifest_xml,
-            r#"<manifest package="com.android.HelloH5" android:versionCode="1" android:versionName="1.0"><uses-permission android:name="com.HBuilder.integrate.permission.MIPUSH_RECEIVE"/></manifest>"#,
+            r#"<manifest package="com.android.HelloH5" android:versionCode="1" android:versionName="1.0"><uses-permission android:name="com.HBuilder.integrate.permission.MIPUSH_RECEIVE"/><application android:debuggable="true"></application></manifest>"#,
         )
         .unwrap();
         assert!(
@@ -1701,6 +1746,7 @@ mod tests {
                 "6.9.0",
                 "690",
                 &["com.android.HelloH5", "com.HBuilder.integrate"],
+                true,
             )
             .unwrap()
         );
@@ -1711,6 +1757,7 @@ mod tests {
         assert!(mf_txt.contains(r#"uni.UNI3042F00.permission.MIPUSH_RECEIVE"#));
         assert!(!mf_txt.contains("com.HBuilder.integrate"));
         assert!(!mf_txt.contains("com.android.HelloH5"));
+        assert!(!mf_txt.contains("android:debuggable"));
 
         // 5. Java wxapi package migration
         fs::write(

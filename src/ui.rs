@@ -57,6 +57,7 @@ pub struct PackerApp {
 
     // 任务状态
     is_busy: bool,
+    dialog_open: bool,
     task_started_at: Option<Instant>,
     status_message: String,
     logs: Vec<String>,
@@ -159,7 +160,7 @@ impl PackerApp {
         );
         let package_name_input = make_input(
             &profile.package_name,
-            "例如：uni.app.UNI3042F00",
+            "例如：uni.UNI3042F00",
             window,
             cx,
         );
@@ -299,6 +300,7 @@ impl PackerApp {
             show_env_settings: false,
             show_advanced_override: false,
             is_busy: false,
+            dialog_open: false,
             task_started_at: None,
             status_message: "检测环境中...".to_string(),
             logs: initial_logs,
@@ -544,31 +546,117 @@ impl PackerApp {
         cx.notify();
     }
 
+    fn spawn_external_dialog(
+        &mut self,
+        args: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Option<PathBuf>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+
+        let (tx, rx) = mpsc::channel::<Result<Option<PathBuf>, String>>();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<Option<PathBuf>, String> {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+                let mut cmd = Command::new(exe);
+                cmd.args(&args);
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let output = cmd
+                    .output()
+                    .map_err(|e| format!("启动文件选择窗口进程失败: {e}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "文件选择窗口异常退出 (code={:?})",
+                        output.status.code()
+                    ));
+                }
+                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if raw.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(PathBuf::from(raw)))
+                }
+            })();
+            let _ = tx.send(res);
+        });
+
+        let weak_self = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                    if let Ok(res) = rx.try_recv() {
+                        let _ = cx.update(|window, cx| {
+                            if let Some(entity) = weak_self.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.dialog_open = false;
+                                    match res {
+                                        Ok(picked) => on_done(this, picked, window, cx),
+                                        Err(err) => {
+                                            this.append_log(format!("[警告] {err}"));
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
+
     fn pick_sdk_zip_and_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_busy {
             return;
         }
-        if let Some(zip_file) = rfd::FileDialog::new()
-            .add_filter("DCloud Android 离线 SDK 压缩包", &["zip"])
-            .pick_file()
-        {
-            let path_str = normalize_path(&zip_file);
-            self.offline_sdk_input
-                .update(cx, |s, cx| s.set_value(path_str, window, cx));
-            self.trigger_init_template(window, cx);
-        }
+        let initial_dir = existing_dir_hint(&self.offline_sdk_input.read(cx).value())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let args = vec![
+            "--dialog-pick-file".to_string(),
+            "DCloud Android 离线 SDK 压缩包".to_string(),
+            "zip".to_string(),
+            initial_dir,
+        ];
+        self.spawn_external_dialog(args, window, cx, |this, picked, window, cx| {
+            if let Some(zip_file) = picked {
+                let path_str = normalize_path(&zip_file);
+                this.offline_sdk_input
+                    .update(cx, |s, cx| s.set_value(path_str, window, cx));
+                this.trigger_init_template(window, cx);
+            }
+        });
     }
 
     fn pick_sdk_folder_and_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_busy {
             return;
         }
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            let path_str = normalize_path(&folder);
-            self.offline_sdk_input
-                .update(cx, |s, cx| s.set_value(path_str, window, cx));
-            self.trigger_init_template(window, cx);
-        }
+        let initial_dir = existing_dir_hint(&self.offline_sdk_input.read(cx).value())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let args = vec!["--dialog-pick-folder".to_string(), initial_dir];
+        self.spawn_external_dialog(args, window, cx, |this, picked, window, cx| {
+            if let Some(folder) = picked {
+                let path_str = normalize_path(&folder);
+                this.offline_sdk_input
+                    .update(cx, |s, cx| s.set_value(path_str, window, cx));
+                this.trigger_init_template(window, cx);
+            }
+        });
     }
 
     fn start_worker_poller(
@@ -885,17 +973,23 @@ impl PackerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            let path_str = normalize_path(&folder);
-            target.update(cx, |s, cx| s.set_value(path_str, window, cx));
-            if reload_manifest_after {
-                self.reload_manifest(window, cx);
-            } else {
-                self.sync_inputs_to_config(cx);
-                let _ = self.config.save();
-                cx.notify();
+        let initial_dir = existing_dir_hint(&target.read(cx).value())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let args = vec!["--dialog-pick-folder".to_string(), initial_dir];
+        self.spawn_external_dialog(args, window, cx, move |this, picked, window, cx| {
+            if let Some(folder) = picked {
+                let path_str = normalize_path(&folder);
+                target.update(cx, |s, cx| s.set_value(path_str, window, cx));
+                if reload_manifest_after {
+                    this.reload_manifest(window, cx);
+                } else {
+                    this.sync_inputs_to_config(cx);
+                    let _ = this.config.save();
+                    cx.notify();
+                }
             }
-        }
+        });
     }
 
     fn pick_file_for(
@@ -906,16 +1000,24 @@ impl PackerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(file) = rfd::FileDialog::new()
-            .add_filter(filter_name, exts)
-            .pick_file()
-        {
-            let path_str = normalize_path(&file);
-            target.update(cx, |s, cx| s.set_value(path_str, window, cx));
-            self.sync_inputs_to_config(cx);
-            let _ = self.config.save();
-            cx.notify();
-        }
+        let initial_dir = existing_dir_hint(&target.read(cx).value())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let args = vec![
+            "--dialog-pick-file".to_string(),
+            filter_name.to_string(),
+            exts.join(","),
+            initial_dir,
+        ];
+        self.spawn_external_dialog(args, window, cx, move |this, picked, window, cx| {
+            if let Some(file) = picked {
+                let path_str = normalize_path(&file);
+                target.update(cx, |s, cx| s.set_value(path_str, window, cx));
+                this.sync_inputs_to_config(cx);
+                let _ = this.config.save();
+                cx.notify();
+            }
+        });
     }
 
     fn open_folder_in_explorer(&mut self, dir: &str, cx: &mut Context<Self>) {
@@ -1876,6 +1978,19 @@ fn format_elapsed_whole(duration: Duration) -> String {
         format!("{mins} 分 {secs} 秒")
     } else {
         format!("{secs} 秒")
+    }
+}
+
+fn existing_dir_hint(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_dir() {
+        Some(p)
+    } else {
+        p.parent().filter(|parent| parent.is_dir()).map(Path::to_path_buf)
     }
 }
 

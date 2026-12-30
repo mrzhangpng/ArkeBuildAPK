@@ -3,6 +3,7 @@
 /output/
 /*.exe
 /hbx-packer-config.json
+/hbx-packer-crash.log
 *.keystore
 *.jks
 *.apk
