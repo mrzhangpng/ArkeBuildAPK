@@ -298,10 +298,11 @@ pub fn run_pack(
     ));
     log(format!("前端资源源目录: {}", www_src.display()));
 
-    // 5. 同步 local.properties
+    // 5. 同步 local.properties 与 gradle.properties（允许中文路径 + 统一 UTF-8）
     if let Some(sdk_path) = &env.sdk_path {
         write_local_properties(&template_dir, sdk_path)?;
     }
+    ensure_gradle_properties(&template_dir)?;
 
     // 6. 替换 assets/apps/<AppID>/www
     let apps_dir = app_module.join("src").join("main").join("assets").join("apps");
@@ -596,16 +597,16 @@ fn update_build_gradle(
     }
 
     if inject_release_signing && !signing.keystore_path.trim().is_empty() {
-        let ks = signing.keystore_path.trim().replace('\\', "/");
-        let sp = escape_gradle_str(&signing.store_password);
-        let ka = escape_gradle_str(signing.key_alias.trim());
+        let ks = escape_gradle_single_quote(&signing.keystore_path.trim().replace('\\', "/"));
+        let sp = escape_gradle_single_quote(&signing.store_password);
+        let ka = escape_gradle_single_quote(signing.key_alias.trim());
         // 私钥密码留空则自动沿用证书库密码
         let kp_raw = if signing.key_password.is_empty() {
             &signing.store_password
         } else {
             &signing.key_password
         };
-        let kp = escape_gradle_str(kp_raw);
+        let kp = escape_gradle_single_quote(kp_raw);
 
         let signing_snippet = format!(
             r#"
@@ -613,10 +614,10 @@ fn update_build_gradle(
 android {{
     signingConfigs {{
         hbxPackerRelease {{
-            storeFile file("{ks}")
-            storePassword "{sp}"
-            keyAlias "{ka}"
-            keyPassword "{kp}"
+            storeFile file('{ks}')
+            storePassword '{sp}'
+            keyAlias '{ka}'
+            keyPassword '{kp}'
             v1SigningEnabled true
             v2SigningEnabled true
         }}
@@ -638,8 +639,8 @@ android {{
     Ok(())
 }
 
-fn escape_gradle_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn escape_gradle_single_quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 fn replace_app_icons_from_manifest(
@@ -758,6 +759,35 @@ fn replace_splash_image(
     Ok(())
 }
 
+fn ensure_gradle_properties(template_dir: &Path) -> Result<()> {
+    let props_path = template_dir.join("gradle.properties");
+    let mut content = if props_path.exists() {
+        fs::read_to_string(&props_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let mut changed = false;
+    if !content.contains("android.overridePathCheck=") {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str("android.overridePathCheck=true\n");
+        changed = true;
+    }
+    if !content.contains("file.encoding=UTF-8") {
+        if !content.contains("org.gradle.jvmargs=") {
+            content.push_str("org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n");
+            changed = true;
+        }
+    }
+
+    if changed {
+        fs::write(&props_path, content)?;
+    }
+    Ok(())
+}
+
 fn stream_child_output(
     child: &mut std::process::Child,
     log: &mut impl FnMut(String),
@@ -767,33 +797,39 @@ fn stream_child_output(
 
     let (tx, rx) = std::sync::mpsc::channel::<String>();
 
-    let t1 = stdout.map(|out| {
-        let tx = tx.clone();
+    let spawn_reader = |stream: Box<dyn std::io::Read + Send>, tx: std::sync::mpsc::Sender<String>| {
         std::thread::spawn(move || {
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                let _ = tx.send(line);
+            let mut reader = BufReader::new(stream);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&buf).into_owned();
+                        let _ = tx.send(text);
+                    }
+                    Err(_) => break,
+                }
             }
         })
-    });
+    };
 
-    let t2 = stderr.map(|err| {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        })
-    });
+    let t1 = stdout.map(|out| spawn_reader(Box::new(out), tx.clone()));
+    let t2 = stderr.map(|err| spawn_reader(Box::new(err), tx.clone()));
 
     drop(tx);
 
     for line in rx {
-        let trimmed = line.trim_end();
-        if !trimmed.is_empty() {
-            log(trimmed.to_string());
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
+        // 过滤 Gradle wrapper 下载时纯 '.' 的进度刷屏行
+        if trimmed.len() >= 10 && trimmed.chars().all(|c| c == '.') {
+            continue;
+        }
+        log(trimmed.to_string());
     }
 
     if let Some(t) = t1 {
