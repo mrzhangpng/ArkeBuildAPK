@@ -246,7 +246,21 @@ pub fn run_pack(
     };
     log(format!("========== 开始任务: {title} =========="));
 
-    // 1. 读取项目 manifest.json
+    // 1. 校验编译与签名环境（提前到最开始，避免浪费时间编译后才因密码错误失败）
+    if action == PackAction::BuildApk {
+        if env.jdk_path.is_none() {
+            bail!("未检测到 JDK，无法执行 Gradle 编译");
+        }
+        if env.sdk_path.is_none() {
+            bail!("未检测到 Android SDK，无法执行 Gradle 编译");
+        }
+        if is_release {
+            validate_signing(&profile.signing)?;
+            verify_keystore_signing(env, &profile.signing, &mut log)?;
+        }
+    }
+
+    // 2. 读取项目 manifest.json / manifest.config.ts
     let project_dir = PathBuf::from(profile.project_dir.trim());
     let manifest = ManifestInfo::load_from_project(&project_dir);
 
@@ -394,7 +408,7 @@ pub fn run_pack(
         return Ok(None);
     }
 
-    // 13. 校验编译与签名环境
+    // 13. 校验编译环境
     let jdk_path = env
         .jdk_path
         .as_ref()
@@ -403,10 +417,6 @@ pub fn run_pack(
         .sdk_path
         .as_ref()
         .context("未检测到 Android SDK，无法执行 Gradle 编译")?;
-
-    if is_release {
-        validate_signing(&profile.signing)?;
-    }
 
     // 14. 执行 Gradle 编译
     let gradlew = template_dir.join("gradlew.bat");
@@ -472,7 +482,7 @@ fn first_non_empty(candidates: &[&str]) -> String {
     String::new()
 }
 
-fn validate_signing(signing: &SigningConfig) -> Result<()> {
+pub fn validate_signing(signing: &SigningConfig) -> Result<()> {
     if signing.keystore_path.trim().is_empty() {
         bail!("请选择自有证书文件 (.keystore / .jks)，或切换为「使用公共测试证书」");
     }
@@ -485,6 +495,98 @@ fn validate_signing(signing: &SigningConfig) -> Result<()> {
     if signing.key_alias.trim().is_empty() {
         bail!("证书别名不能为空");
     }
+    Ok(())
+}
+
+/// 打包前使用 keytool 只读预校验：证书库密码、证书别名、证书私钥密码
+pub fn verify_keystore_signing(
+    env: &EnvStatus,
+    signing: &SigningConfig,
+    mut log: impl FnMut(String),
+) -> Result<()> {
+    validate_signing(signing)?;
+
+    let keytool = env
+        .keytool_path
+        .as_ref()
+        .context("未找到 JDK keytool.exe，无法校验签名证书")?;
+
+    let ks_path = signing.keystore_path.trim();
+    let alias = signing.key_alias.trim();
+    let store_pw = &signing.store_password;
+    let key_pw = if signing.key_password.is_empty() {
+        store_pw.as_str()
+    } else {
+        signing.key_password.as_str()
+    };
+
+    log("正在预校验签名证书密码与别名...".to_string());
+
+    // 步骤 1：校验 keystore 文件与证书库密码
+    let out1 = hidden_command(keytool)
+        .args(["-list", "-keystore", ks_path, "-storepass", store_pw])
+        .output()
+        .context("执行 keytool 校验证书库密码失败")?;
+    if !out1.status.success() {
+        bail!("证书库密码不正确，或证书文件已损坏（请检查密码大小写及前后空格）");
+    }
+
+    // 步骤 2：校验证书别名是否存在
+    let out2 = hidden_command(keytool)
+        .args([
+            "-list",
+            "-keystore",
+            ks_path,
+            "-alias",
+            alias,
+            "-storepass",
+            store_pw,
+        ])
+        .output()
+        .context("执行 keytool 校验证书别名失败")?;
+    if !out2.status.success() {
+        bail!("证书库密码正确，但找不到别名「{alias}」（请检查证书别名拼写和大小写）");
+    }
+
+    // 步骤 3：通过导出到临时文件只读校验私钥密码（不修改原证书）
+    let temp_p12 = std::env::temp_dir().join(format!(
+        "hbx_keycheck_{}_{}.p12",
+        std::process::id(),
+        Local::now().timestamp_millis()
+    ));
+    let _ = fs::remove_file(&temp_p12);
+
+    let out3 = hidden_command(keytool)
+        .args([
+            "-importkeystore",
+            "-srckeystore",
+            ks_path,
+            "-srcalias",
+            alias,
+            "-srcstorepass",
+            store_pw,
+            "-srckeypass",
+            key_pw,
+            "-destkeystore",
+            &temp_p12.to_string_lossy(),
+            "-deststoretype",
+            "PKCS12",
+            "-deststorepass",
+            "check123",
+            "-destkeypass",
+            "check123",
+            "-noprompt",
+        ])
+        .output()
+        .context("执行 keytool 校验证书私钥密码失败")?;
+
+    let _ = fs::remove_file(&temp_p12);
+
+    if !out3.status.success() {
+        bail!("证书库密码和别名均正确，但「证书私钥密码」不正确（请填写正确的私钥密码）");
+    }
+
+    log(format!("签名证书校验通过 (alias={alias})"));
     Ok(())
 }
 

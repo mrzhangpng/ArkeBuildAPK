@@ -3,7 +3,7 @@ use crate::config::{
     app_base_dir, normalize_path,
 };
 use crate::env_check::{EnvStatus, detect_environment, init_template_from_offline_sdk};
-use crate::packer::{PackAction, generate_keystore, run_pack};
+use crate::packer::{PackAction, generate_keystore, run_pack, verify_keystore_signing};
 use chrono::Local;
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
@@ -80,7 +80,8 @@ pub struct PackerApp {
 
 impl PackerApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
+        let shortcut_notice = crate::shortcut::ensure_desktop_shortcut_on_first_run(&mut config);
         // 不在主线程同步跑外部命令（java -version / where.exe），避免窗口启动白屏卡顿
         let env_status = EnvStatus::default();
         let profile = config.active_profile().clone();
@@ -237,6 +238,9 @@ impl PackerApp {
         );
 
         let mut initial_logs = Vec::new();
+        if let Some(msg) = shortcut_notice {
+            initial_logs.push(format!("[{}] {}", Local::now().format("%H:%M:%S"), msg));
+        }
         initial_logs.push(format!(
             "[{}] 界面已就绪，正在后台检测 JDK / Android SDK / 模板工程...",
             Local::now().format("%H:%M:%S")
@@ -707,6 +711,43 @@ impl PackerApp {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: true,
                         summary: "签名证书已生成并自动填入".to_string(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Done {
+                        ok: false,
+                        summary: format!("{e:#}"),
+                    });
+                }
+            }
+        });
+    }
+
+    fn trigger_verify_keystore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+        self.sync_inputs_to_config(cx);
+        let _ = self.config.save();
+
+        let global = self.config.global.clone();
+        let signing = self.config.active_profile().signing.clone();
+
+        self.status_message = "正在校验证书密码...".to_string();
+        let (tx, rx) = mpsc::channel();
+        self.start_worker_poller(rx, window, cx);
+
+        std::thread::spawn(move || {
+            let env = detect_environment(&global);
+            let tx_log = tx.clone();
+            let res = verify_keystore_signing(&env, &signing, move |line| {
+                let _ = tx_log.send(WorkerEvent::Log(line));
+            });
+            match res {
+                Ok(_) => {
+                    let _ = tx.send(WorkerEvent::Done {
+                        ok: true,
+                        summary: "证书密码与别名校验通过，可以放心打包".to_string(),
                     });
                 }
                 Err(e) => {
@@ -1230,6 +1271,15 @@ impl PackerApp {
                                                 window,
                                                 cx,
                                             );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("verify-keystore")
+                                        .small()
+                                        .label("校验密码")
+                                        .disabled(self.is_busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.trigger_verify_keystore(window, cx);
                                         })),
                                 )
                                 .child(
