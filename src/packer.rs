@@ -256,7 +256,7 @@ pub fn run_pack(
         "内置 Android 模板工程未初始化或结构无效，请先展开顶部「离线打包环境设置」选择 DCloud 离线 SDK 并初始化模板工程"
     })?;
 
-    // 3. 确定最终打包元数据（优先高级覆盖，否则自动用 manifest.json）
+    // 3. 确定最终打包元数据（优先界面填写值，否则自动用 manifest.config.ts / manifest.json）
     let app_name = first_non_empty(&[&profile.override_app_name, &manifest.app_name, "UniApp"]);
     let version_name =
         first_non_empty(&[&profile.override_version_name, &manifest.version_name, "1.0.0"]);
@@ -266,6 +266,20 @@ pub fn run_pack(
 
     if package_name.is_empty() {
         bail!("Android 包名不能为空");
+    }
+
+    // 3.5 若界面版本号与项目 manifest.config.ts / manifest.json 不同，打包前自动同步回写，确保前后端版本号一致
+    if project_dir.exists()
+        && (version_name != manifest.version_name || version_code != manifest.version_code)
+    {
+        let updated =
+            ManifestInfo::write_version_to_project(&project_dir, &version_name, &version_code)?;
+        if !updated.is_empty() {
+            log(format!(
+                "已同步版本号 v{version_name} ({version_code}) 写回项目: {}",
+                updated.join(", ")
+            ));
+        }
     }
 
     // 4. 获取前端打包资源目录（支持自动编译源码或复用已有产物）

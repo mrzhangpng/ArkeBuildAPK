@@ -201,15 +201,25 @@ impl PackerApp {
             window,
             cx,
         );
+        let init_ver_name = if !profile.override_version_name.is_empty() {
+            profile.override_version_name.clone()
+        } else {
+            manifest_info.version_name.clone()
+        };
+        let init_ver_code = if !profile.override_version_code.is_empty() {
+            profile.override_version_code.clone()
+        } else {
+            manifest_info.version_code.clone()
+        };
         let override_version_name_input = make_input(
-            &profile.override_version_name,
-            "留空用 manifest",
+            &init_ver_name,
+            "如 6.7.0",
             window,
             cx,
         );
         let override_version_code_input = make_input(
-            &profile.override_version_code,
-            "留空用 manifest",
+            &init_ver_code,
+            "如 670",
             window,
             cx,
         );
@@ -383,8 +393,18 @@ impl PackerApp {
         set_val(&self.custom_resource_dir_input, p.custom_resource_dir, window, cx);
         set_val(&self.frontend_cmd_input, p.frontend_build_cmd, window, cx);
         set_val(&self.override_app_name_input, p.override_app_name, window, cx);
-        set_val(&self.override_version_name_input, p.override_version_name, window, cx);
-        set_val(&self.override_version_code_input, p.override_version_code, window, cx);
+        let vn = if !p.override_version_name.is_empty() {
+            p.override_version_name
+        } else {
+            self.manifest_info.version_name.clone()
+        };
+        let vc = if !p.override_version_code.is_empty() {
+            p.override_version_code
+        } else {
+            self.manifest_info.version_code.clone()
+        };
+        set_val(&self.override_version_name_input, vn, window, cx);
+        set_val(&self.override_version_code_input, vc, window, cx);
         set_val(&self.override_icon_input, p.override_icon_path, window, cx);
         set_val(&self.override_splash_input, p.override_splash_path, window, cx);
     }
@@ -399,13 +419,49 @@ impl PackerApp {
                 self.package_name_input
                     .update(cx, |s, cx| s.set_value(pkg, window, cx));
             }
-            self.append_log(format!("已读取项目 manifest -> {}", info.summary_badge()));
+            if !info.version_name.is_empty() {
+                let vn = info.version_name.clone();
+                self.override_version_name_input
+                    .update(cx, |s, cx| s.set_value(vn, window, cx));
+            }
+            if !info.version_code.is_empty() {
+                let vc = info.version_code.clone();
+                self.override_version_code_input
+                    .update(cx, |s, cx| s.set_value(vc, window, cx));
+            }
+            self.append_log(format!("已读取项目配置 -> {}", info.summary_badge()));
         } else {
-            self.append_log("未在该目录中找到 manifest.json 或 src/manifest.json");
+            self.append_log("未在该目录中找到 manifest.config.ts 或 manifest.json");
         }
         self.manifest_info = info;
         self.sync_inputs_to_config(cx);
         let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn save_version_to_project(&mut self, cx: &mut Context<Self>) {
+        self.sync_inputs_to_config(cx);
+        let dir = PathBuf::from(self.project_dir_input.read(cx).value().trim());
+        let vn = self.override_version_name_input.read(cx).value().trim().to_string();
+        let vc = self.override_version_code_input.read(cx).value().trim().to_string();
+        match ManifestInfo::write_version_to_project(&dir, &vn, &vc) {
+            Ok(files) if !files.is_empty() => {
+                self.manifest_info = ManifestInfo::load_from_project(&dir);
+                let _ = self.config.save();
+                self.status_message = format!("已写回版本 v{vn} ({vc})");
+                self.append_log(format!(
+                    "已将版本号 v{vn} ({vc}) 写回项目文件: {}",
+                    files.join(", ")
+                ));
+            }
+            Ok(_) => {
+                self.append_log("版本号与项目文件一致，无需修改。");
+            }
+            Err(e) => {
+                self.status_message = format!("写入版本失败: {e}");
+                self.append_log(format!("[失败] 写入版本号失败: {e:#}"));
+            }
+        }
         cx.notify();
     }
 
@@ -1045,13 +1101,69 @@ impl PackerApp {
                             ),
                     ),
             )
-            // 1. Android 包名 + DCloud AppKey
+            // 1. Android 包名 + 版本号（支持直接读写 manifest.config.ts）+ DCloud AppKey
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(label_box("Android包名"))
-                    .child(div().flex_1().child(Input::new(&self.package_name_input).small())),
+                    .gap(px(12.0))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(label_box("Android包名"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.package_name_input).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(145.0))
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(0x374151))
+                                    .child("版本名"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.override_version_name_input).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(125.0))
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(0x374151))
+                                    .child("版本号"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.override_version_code_input).small()),
+                            ),
+                    )
+                    .child(
+                        Button::new("save-version-ts")
+                            .small()
+                            .ghost()
+                            .label("写回版本")
+                            .disabled(self.is_busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_version_to_project(cx);
+                            })),
+                    ),
             )
             .child(
                 h_flex()
@@ -1311,42 +1423,12 @@ impl PackerApp {
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(10.0))
+                                .gap(px(8.0))
+                                .child(label_box("覆盖应用名"))
                                 .child(
-                                    h_flex()
+                                    div()
                                         .flex_1()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(label_box("覆盖应用名"))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&self.override_app_name_input).small()),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w(px(210.0))
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(div().text_size(px(12.0)).text_color(rgb(0x374151)).child("版本名"))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&self.override_version_name_input).small()),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w(px(180.0))
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(div().text_size(px(12.0)).text_color(rgb(0x374151)).child("版本号"))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&self.override_version_code_input).small()),
-                                        ),
+                                        .child(Input::new(&self.override_app_name_input).small()),
                                 ),
                         )
                         .child(

@@ -30,6 +30,7 @@ pub enum ResourceSourceMode {
 pub struct ManifestInfo {
     pub found: bool,
     pub manifest_path: Option<PathBuf>,
+    pub manifest_ts_path: Option<PathBuf>,
     pub app_name: String,
     pub app_id: String,
     pub version_name: String,
@@ -47,74 +48,174 @@ impl ManifestInfo {
             return info;
         }
 
+        // 1. 先检查 unibest 的 manifest.config.ts / manifest.config.js（版本号真源）
+        for ts_name in ["manifest.config.ts", "manifest.config.js"] {
+            let p = project_dir.join(ts_name);
+            if p.exists() {
+                info.manifest_ts_path = Some(p);
+                break;
+            }
+        }
+
+        // 2. 读取 src/manifest.json 或 manifest.json
         let candidates = [
             project_dir.join("src").join("manifest.json"),
             project_dir.join("manifest.json"),
         ];
-        let Some(manifest_path) = candidates.into_iter().find(|p| p.exists()) else {
-            return info;
-        };
+        if let Some(manifest_path) = candidates.into_iter().find(|p| p.exists()) {
+            if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                let cleaned = strip_json_comments(&raw);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+                    info.found = true;
+                    info.manifest_path = Some(manifest_path);
+                    info.app_name = val
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    info.app_id = val
+                        .get("appid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    info.version_name = val
+                        .get("versionName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("1.0.0")
+                        .to_string();
+                    info.version_code = match val.get("versionCode") {
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(serde_json::Value::Number(n)) => n.to_string(),
+                        _ => "100".to_string(),
+                    };
 
-        let Ok(raw) = fs::read_to_string(&manifest_path) else {
-            return info;
-        };
-        let cleaned = strip_json_comments(&raw);
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
-            return info;
-        };
+                    if let Some(icons) = val
+                        .pointer("/app-plus/distribute/icons/android")
+                        .and_then(|v| v.as_object())
+                    {
+                        for (density, rel) in icons {
+                            if let Some(rel_str) = rel.as_str() {
+                                let abs = project_dir.join(rel_str.replace('/', "\\"));
+                                if abs.exists() {
+                                    info.android_icons.push((density.clone(), abs));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-        info.found = true;
-        info.manifest_path = Some(manifest_path);
-        info.app_name = val
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        info.app_id = val
-            .get("appid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        info.version_name = val
-            .get("versionName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("1.0.0")
-            .to_string();
-        info.version_code = match val.get("versionCode") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Number(n)) => n.to_string(),
-            _ => "100".to_string(),
-        };
+        // 3. 若存在 manifest.config.ts，以其中的 versionName / versionCode 为准
+        if let Some(ts_path) = &info.manifest_ts_path {
+            if let Ok(ts_raw) = fs::read_to_string(ts_path) {
+                info.found = true;
+                if let Some(vn) = extract_ts_field(&ts_raw, "versionName") {
+                    info.version_name = vn;
+                }
+                if let Some(vc) = extract_ts_field(&ts_raw, "versionCode") {
+                    info.version_code = vc;
+                }
+            }
+        }
 
         if !info.app_id.is_empty() {
             let suffix = info.app_id.trim_start_matches("__UNI__");
             info.default_package_name = format!("uni.app.UNI{suffix}");
         }
 
-        if let Some(icons) = val
-            .pointer("/app-plus/distribute/icons/android")
-            .and_then(|v| v.as_object())
-        {
-            for (density, rel) in icons {
-                if let Some(rel_str) = rel.as_str() {
-                    let abs = project_dir.join(rel_str.replace('/', "\\"));
-                    if abs.exists() {
-                        info.android_icons.push((density.clone(), abs));
-                    }
-                }
-            }
-        }
-
-        info.has_existing_dist = project_dir.join("dist").join("build").join("app").join("manifest.json").exists()
+        info.has_existing_dist = project_dir
+            .join("dist")
+            .join("build")
+            .join("app")
+            .join("manifest.json")
+            .exists()
             || project_dir.join("unpackage").join("resources").exists();
 
         info
     }
 
+    /// 将版本号同步回写到项目的 manifest.config.ts（若存在）与 manifest.json
+    pub fn write_version_to_project(
+        project_dir: &Path,
+        version_name: &str,
+        version_code: &str,
+    ) -> Result<Vec<String>> {
+        let mut updated_files = Vec::new();
+        let vn = version_name.trim();
+        let vc = version_code.trim();
+        if vn.is_empty() && vc.is_empty() {
+            return Ok(updated_files);
+        }
+
+        for ts_name in ["manifest.config.ts", "manifest.config.js"] {
+            let p = project_dir.join(ts_name);
+            if p.exists() {
+                let mut content = fs::read_to_string(&p)?;
+                let mut changed = false;
+                if !vn.is_empty() {
+                    if let Some(next) = replace_ts_field(&content, "versionName", vn) {
+                        if next != content {
+                            content = next;
+                            changed = true;
+                        }
+                    }
+                }
+                if !vc.is_empty() {
+                    if let Some(next) = replace_ts_field(&content, "versionCode", vc) {
+                        if next != content {
+                            content = next;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    fs::write(&p, content)?;
+                    updated_files.push(ts_name.to_string());
+                }
+            }
+        }
+
+        for json_rel in ["src\\manifest.json", "manifest.json"] {
+            let p = project_dir.join(json_rel);
+            if p.exists() {
+                let mut content = fs::read_to_string(&p)?;
+                let mut changed = false;
+                if !vn.is_empty() {
+                    if let Some(next) = replace_ts_field(&content, "versionName", vn) {
+                        if next != content {
+                            content = next;
+                            changed = true;
+                        }
+                    }
+                }
+                if !vc.is_empty() {
+                    if let Some(next) = replace_ts_field(&content, "versionCode", vc) {
+                        if next != content {
+                            content = next;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    fs::write(&p, content)?;
+                    updated_files.push(json_rel.to_string());
+                }
+            }
+        }
+
+        Ok(updated_files)
+    }
+
     pub fn summary_badge(&self) -> String {
         if !self.found {
-            return "未识别到 manifest.json（可选择 uni-app 项目目录）".to_string();
+            return "未识别到 manifest 配置（可选择 uni-app 项目目录）".to_string();
         }
+        let ver_src = if self.manifest_ts_path.is_some() {
+            "manifest.config.ts"
+        } else {
+            "manifest.json"
+        };
         let icon_tip = if self.android_icons.is_empty() {
             "未配图标"
         } else {
@@ -126,10 +227,49 @@ impl ManifestInfo {
             "需编译源码"
         };
         format!(
-            "{}  |  {}  |  v{} ({})  |  {}  |  {}",
-            self.app_name, self.app_id, self.version_name, self.version_code, icon_tip, dist_tip
+            "{}  |  {}  |  v{} ({} · 来源:{})  |  {}  |  {}",
+            self.app_name,
+            self.app_id,
+            self.version_name,
+            self.version_code,
+            ver_src,
+            icon_tip,
+            dist_tip
         )
     }
+}
+
+fn extract_ts_field(content: &str, key: &str) -> Option<String> {
+    let pattern = format!(r#"['"]?{key}['"]?\s*:\s*(?:['"]([^'"]+)['"]|(\d+))"#);
+    let re = regex::Regex::new(&pattern).ok()?;
+    let caps = re.captures(content)?;
+    caps.get(1)
+        .or_else(|| caps.get(2))
+        .map(|m| m.as_str().to_string())
+}
+
+fn replace_ts_field(content: &str, key: &str, new_val: &str) -> Option<String> {
+    // 优先匹配带引号的字符串值：'versionName': '6.7.0' 或 "versionName": "6.7.0"
+    let pat_str = format!(r#"(['"]?{key}['"]?\s*:\s*['"])([^'"]*)(['"])"#);
+    let re_str = regex::Regex::new(&pat_str).ok()?;
+    if re_str.is_match(content) {
+        return Some(
+            re_str
+                .replace(content, format!("${{1}}{new_val}${{3}}"))
+                .into_owned(),
+        );
+    }
+    // 兜底匹配纯数字值：versionCode: 670
+    let pat_num = format!(r#"(['"]?{key}['"]?\s*:\s*)(\d+)"#);
+    let re_num = regex::Regex::new(&pat_num).ok()?;
+    if re_num.is_match(content) {
+        return Some(
+            re_num
+                .replace(content, format!("${{1}}{new_val}"))
+                .into_owned(),
+        );
+    }
+    None
 }
 
 /// 兼容 HBuilderX manifest.json 里可能带的 // 或 /* */ 注释
