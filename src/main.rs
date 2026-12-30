@@ -3,6 +3,8 @@
 mod config;
 mod env_check;
 mod packer;
+mod shortcut;
+mod splash;
 mod ui;
 
 use gpui::{App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size};

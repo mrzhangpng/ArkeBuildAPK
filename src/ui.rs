@@ -1,21 +1,26 @@
 use crate::config::{
-    AppConfig, CertMode, ManifestInfo, PackageType, ProjectProfile, ResourceSourceMode,
+    AbiPreset, AppConfig, CertMode, ManifestInfo, PackageType, ProjectProfile, ResourceSourceMode,
     app_base_dir, normalize_path,
 };
 use crate::env_check::{EnvStatus, detect_environment, init_template_from_offline_sdk};
-use crate::packer::{PackAction, generate_keystore, run_pack, verify_keystore_signing};
+use crate::packer::{
+    PackAction, format_duration, generate_keystore, run_pack, verify_keystore_signing,
+};
 use chrono::Local;
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, prelude::*, px, rgb,
+    SharedString, Styled, Subscription, Window, div, prelude::*, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
-use gpui_component::{Disableable, Sizable, h_flex, v_flex};
-use std::path::PathBuf;
+use gpui_component::select::{Select, SelectEvent, SelectState};
+use gpui_component::{Disableable, IndexPath, Sizable, h_flex, v_flex};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 enum WorkerEvent {
     Log(String),
@@ -28,6 +33,7 @@ enum WorkerEvent {
     Done {
         ok: bool,
         summary: String,
+        open_apk_path: Option<PathBuf>,
     },
 }
 
@@ -41,13 +47,17 @@ pub struct PackerApp {
     show_env_settings: bool,
     show_advanced_override: bool,
 
-    // 单选状态（与 HBuilderX 打包弹窗一致）
+    // 单选 / 下拉状态（与 HBuilderX 打包弹窗一致）
     cert_mode: CertMode,
     package_type: PackageType,
     resource_source_mode: ResourceSourceMode,
+    abi_preset: AbiPreset,
+    abi_select: Entity<SelectState<Vec<&'static str>>>,
+    _subscriptions: Vec<Subscription>,
 
     // 任务状态
     is_busy: bool,
+    task_started_at: Option<Instant>,
     status_message: String,
     logs: Vec<String>,
     worker_rx: Option<Receiver<WorkerEvent>>,
@@ -232,7 +242,7 @@ impl PackerApp {
         );
         let override_splash_input = make_input(
             &profile.override_splash_path,
-            "留空不替换启动图（支持 PNG/JPG）",
+            "留空自动生成白底+图标/名称通用开屏图（支持 PNG/JPG/.9.png）",
             window,
             cx,
         );
@@ -253,10 +263,35 @@ impl PackerApp {
             ));
         }
 
+        let abi_labels: Vec<&'static str> = AbiPreset::ALL.iter().map(|p| p.label()).collect();
+        let abi_select = cx.new(|cx| {
+            SelectState::new(
+                abi_labels,
+                Some(IndexPath::default().row(profile.abi_preset.index())),
+                window,
+                cx,
+            )
+        });
+        let abi_sub = cx.subscribe_in(
+            &abi_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<&'static str>>, _, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    this.abi_preset = AbiPreset::from_label(label);
+                    this.sync_inputs_to_config(cx);
+                    let _ = this.config.save();
+                    cx.notify();
+                }
+            },
+        );
+
         let mut app = Self {
             cert_mode: profile.signing.cert_mode,
             package_type: profile.package_type,
             resource_source_mode: profile.resource_source_mode,
+            abi_preset: profile.abi_preset,
+            abi_select,
+            _subscriptions: vec![abi_sub],
             config,
             env_status,
             env_checked: false,
@@ -264,6 +299,7 @@ impl PackerApp {
             show_env_settings: false,
             show_advanced_override: false,
             is_busy: false,
+            task_started_at: None,
             status_message: "检测环境中...".to_string(),
             logs: initial_logs,
             worker_rx: None,
@@ -355,6 +391,7 @@ impl PackerApp {
         p.dcloud_appkey = self.dcloud_appkey_input.read(cx).value().to_string();
         p.package_type = self.package_type;
         p.resource_source_mode = self.resource_source_mode;
+        p.abi_preset = self.abi_preset;
 
         p.signing.cert_mode = self.cert_mode;
         p.signing.keystore_path = self.keystore_path_input.read(cx).value().to_string();
@@ -380,6 +417,10 @@ impl PackerApp {
         self.cert_mode = p.signing.cert_mode;
         self.package_type = p.package_type;
         self.resource_source_mode = p.resource_source_mode;
+        self.abi_preset = p.abi_preset;
+        self.abi_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::default().row(p.abi_preset.index())), window, cx);
+        });
         self.manifest_info = ManifestInfo::load_from_project(&PathBuf::from(p.project_dir.trim()));
 
         let set_val = |entity: &Entity<InputState>, val: String, window: &mut Window, cx: &mut Context<Self>| {
@@ -538,11 +579,13 @@ impl PackerApp {
     ) {
         self.worker_rx = Some(rx);
         self.is_busy = true;
+        self.task_started_at = Some(Instant::now());
         cx.notify();
 
         let weak_self = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
+                let mut last_elapsed_sec = u64::MAX;
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(80))
@@ -562,6 +605,13 @@ impl PackerApp {
                                 }
                             }
                             if pending.is_empty() {
+                                if let Some(started) = this.task_started_at {
+                                    let secs = started.elapsed().as_secs();
+                                    if secs != last_elapsed_sec {
+                                        last_elapsed_sec = secs;
+                                        cx.notify();
+                                    }
+                                }
                                 return;
                             }
                             for ev in pending {
@@ -592,14 +642,24 @@ impl PackerApp {
                                         this.sync_inputs_to_config(cx);
                                         let _ = this.config.save();
                                     }
-                                    WorkerEvent::Done { ok, summary } => {
+                                    WorkerEvent::Done {
+                                        ok,
+                                        summary,
+                                        open_apk_path,
+                                    } => {
                                         this.is_busy = false;
+                                        this.task_started_at = None;
                                         this.status_message = summary.clone();
                                         this.append_log(if ok {
                                             format!("[完成] {summary}")
                                         } else {
                                             format!("[失败] {summary}")
                                         });
+                                        if ok {
+                                            if let Some(apk_path) = open_apk_path {
+                                                this.reveal_file_in_explorer(&apk_path);
+                                            }
+                                        }
                                         this.worker_rx = None;
                                         finished = true;
                                     }
@@ -650,12 +710,14 @@ impl PackerApp {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: true,
                         summary: "内置模板工程初始化成功".to_string(),
+                        open_apk_path: None,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: false,
                         summary: format!("{e:#}"),
+                        open_apk_path: None,
                     });
                 }
             }
@@ -711,12 +773,14 @@ impl PackerApp {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: true,
                         summary: "签名证书已生成并自动填入".to_string(),
+                        open_apk_path: None,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: false,
                         summary: format!("{e:#}"),
+                        open_apk_path: None,
                     });
                 }
             }
@@ -748,12 +812,14 @@ impl PackerApp {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: true,
                         summary: "证书密码与别名校验通过，可以放心打包".to_string(),
+                        open_apk_path: None,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: false,
                         summary: format!("{e:#}"),
+                        open_apk_path: None,
                     });
                 }
             }
@@ -778,29 +844,34 @@ impl PackerApp {
         self.start_worker_poller(rx, window, cx);
 
         std::thread::spawn(move || {
+            let started = Instant::now();
             let env = detect_environment(&global);
             let _ = tx.send(WorkerEvent::EnvRefreshed(env.clone()));
             let tx_log = tx.clone();
             let res = run_pack(&global, &profile, &env, action, move |line| {
                 let _ = tx_log.send(WorkerEvent::Log(line));
             });
+            let elapsed = format_duration(started.elapsed());
             match res {
                 Ok(Some(apk_path)) => {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: true,
-                        summary: format!("打包成功: {}", apk_path.display()),
+                        summary: format!("打包成功（总耗时 {elapsed}）: {}", apk_path.display()),
+                        open_apk_path: Some(apk_path),
                     });
                 }
                 Ok(None) => {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: true,
-                        summary: "资源与配置同步完成".to_string(),
+                        summary: format!("资源与配置同步完成（总耗时 {elapsed}）"),
+                        open_apk_path: None,
                     });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::Done {
                         ok: false,
-                        summary: format!("{e:#}"),
+                        summary: format!("{e:#}（耗时 {elapsed}）"),
+                        open_apk_path: None,
                     });
                 }
             }
@@ -853,6 +924,33 @@ impl PackerApp {
         if let Err(e) = Command::new("explorer.exe").arg(&p).spawn() {
             self.append_log(format!("打开目录失败: {e}"));
             cx.notify();
+        }
+    }
+
+    fn reveal_file_in_explorer(&mut self, file_path: &Path) {
+        let res = if file_path.exists() {
+            #[cfg(windows)]
+            {
+                let norm = normalize_path(file_path);
+                Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{norm}\""))
+                    .spawn()
+            }
+            #[cfg(not(windows))]
+            {
+                let dir = file_path.parent().unwrap_or(file_path);
+                Command::new("explorer.exe").arg(dir).spawn()
+            }
+        } else if let Some(parent) = file_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            Command::new("explorer.exe").arg(parent).spawn()
+        } else {
+            return;
+        };
+
+        match res {
+            Ok(_) => self.append_log("已自动打开 APK 所在文件夹"),
+            Err(e) => self.append_log(format!("自动打开文件夹失败: {e}")),
         }
     }
 
@@ -1079,6 +1177,7 @@ impl PackerApp {
         let store_pw_empty = self.cert_mode == CertMode::CustomKeystore
             && self.package_type == PackageType::Release
             && self.store_password_input.read(cx).value().is_empty();
+        let appkey_empty = self.dcloud_appkey_input.read(cx).value().trim().is_empty();
 
         v_flex()
             .bg(rgb(0xffffff))
@@ -1207,11 +1306,41 @@ impl PackerApp {
                     ),
             )
             .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(label_box("DCloud AppKey"))
-                    .child(div().flex_1().child(Input::new(&self.dcloud_appkey_input).small())),
+                v_flex()
+                    .gap(px(4.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(label_box("DCloud AppKey"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.dcloud_appkey_input).small()),
+                            )
+                            .child(
+                                Button::new("open-dcloud-dev")
+                                    .small()
+                                    .ghost()
+                                    .label("申请 AppKey")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = Command::new("cmd")
+                                            .args(["/C", "start", "", "https://dev.dcloud.net.cn/"])
+                                            .spawn();
+                                        this.append_log("已打开 DCloud 开发者中心 (https://dev.dcloud.net.cn/)，进入对应应用 -> 离线打包 Key 管理即可生成 AppKey。");
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(appkey_empty, |s| {
+                        s.child(
+                            div()
+                                .pl(px(114.0))
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xdc2626))
+                                .child("提示：离线打包必填 DCloud AppKey，未填写将无法启动（可先点下方「校验密码」获取证书 MD5/SHA1/SHA256）"),
+                        )
+                    }),
             )
             // 2. Android 证书选择（完全对标 HBuilderX）
             .child(
@@ -1406,6 +1535,17 @@ impl PackerApp {
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(label_box("CPU 架构(ABI)"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Select::new(&self.abi_select).small().disabled(self.is_busy)),
+                            ),
                     ),
             )
             // 4. 高级覆盖（默认折叠：平时全部走 manifest.json，不需要碰这里）
@@ -1638,7 +1778,19 @@ impl PackerApp {
                                     } else {
                                         rgb(0x6b7280)
                                     })
-                                    .child(self.status_message.clone()),
+                                    .child(if self.is_busy {
+                                        if let Some(started) = self.task_started_at {
+                                            format!(
+                                                "{} (已耗时 {})",
+                                                self.status_message,
+                                                format_elapsed_whole(started.elapsed())
+                                            )
+                                        } else {
+                                            self.status_message.clone()
+                                        }
+                                    } else {
+                                        self.status_message.clone()
+                                    }),
                             ),
                     )
                     .child(
@@ -1710,6 +1862,20 @@ impl PackerApp {
                         }),
                     ),
             )
+    }
+}
+
+fn format_elapsed_whole(duration: Duration) -> String {
+    let total = duration.as_secs();
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours} 小时 {mins} 分 {secs} 秒")
+    } else if mins > 0 {
+        format!("{mins} 分 {secs} 秒")
+    } else {
+        format!("{secs} 秒")
     }
 }
 

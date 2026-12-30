@@ -26,6 +26,56 @@ pub enum ResourceSourceMode {
     ReuseExisting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AbiPreset {
+    /// 仅 64 位真机 (arm64-v8a，体积最小)
+    Arm64Only,
+    /// 真机双架构 (arm64-v8a + armeabi-v7a，推荐)
+    #[default]
+    RealDeviceDual,
+    /// 全架构 (含模拟器 x86/x86_64，体积最大)
+    AllWithEmulator,
+}
+
+impl AbiPreset {
+    pub const ALL: [Self; 3] = [
+        Self::Arm64Only,
+        Self::RealDeviceDual,
+        Self::AllWithEmulator,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Arm64Only => "仅 64 位真机 (arm64-v8a，体积最小)",
+            Self::RealDeviceDual => "真机双架构 (arm64-v8a + armeabi-v7a，推荐)",
+            Self::AllWithEmulator => "全架构 (含模拟器 x86/x86_64，体积最大)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Arm64Only => 0,
+            Self::RealDeviceDual => 1,
+            Self::AllWithEmulator => 2,
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.label() == label)
+            .unwrap_or_default()
+    }
+
+    pub fn abi_list(self) -> &'static [&'static str] {
+        match self {
+            Self::Arm64Only => &["arm64-v8a"],
+            Self::RealDeviceDual => &["arm64-v8a", "armeabi-v7a"],
+            Self::AllWithEmulator => &["arm64-v8a", "armeabi-v7a", "x86", "x86_64"],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ManifestInfo {
     pub found: bool,
@@ -38,6 +88,10 @@ pub struct ManifestInfo {
     pub default_package_name: String,
     /// (density, absolute_path) 例如 ("xxhdpi", ".../144x144.png")
     pub android_icons: Vec<(String, PathBuf)>,
+    /// 最高分辨率项目图标（优先 1024x1024 / xxxhdpi，用于自动生成通用开屏图）
+    pub best_icon_path: Option<PathBuf>,
+    /// manifest.json 中显式配置的 Android 开屏图（若有）
+    pub android_splash: Option<PathBuf>,
     pub has_existing_dist: bool,
 }
 
@@ -99,6 +153,57 @@ impl ManifestInfo {
                                 if abs.exists() {
                                     info.android_icons.push((density.clone(), abs));
                                 }
+                            }
+                        }
+                    }
+
+                    // 优先挑选最高清图标（appstore 1024x1024 -> xxxhdpi -> xxhdpi -> ...），确保自动生成的开屏图标清晰不糊
+                    if let Some(appstore_rel) = val
+                        .pointer("/app-plus/distribute/icons/ios/appstore")
+                        .and_then(|v| v.as_str())
+                    {
+                        let abs = project_dir.join(appstore_rel.replace('/', "\\"));
+                        if abs.exists() {
+                            info.best_icon_path = Some(abs);
+                        }
+                    }
+                    if info.best_icon_path.is_none() {
+                        for pref in ["xxxhdpi", "xxhdpi", "xhdpi", "hdpi", "mdpi"] {
+                            if let Some((_, p)) = info
+                                .android_icons
+                                .iter()
+                                .find(|(d, _)| d.eq_ignore_ascii_case(pref))
+                            {
+                                info.best_icon_path = Some(p.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if info.best_icon_path.is_none() {
+                        if let Some((_, p)) = info.android_icons.first() {
+                            info.best_icon_path = Some(p.clone());
+                        }
+                    }
+
+                    // 读取 manifest.json 中配置的 Android 自定义开屏启动图（若有）
+                    if let Some(splash_val) = val
+                        .pointer("/app-plus/distribute/splashScreens/android")
+                        .or_else(|| val.pointer("/app-plus/distribute/android/splash"))
+                    {
+                        let rel_opt = if let Some(s) = splash_val.as_str() {
+                            Some(s.to_string())
+                        } else if let Some(obj) = splash_val.as_object() {
+                            ["xxhdpi", "xhdpi", "hdpi", "mdpi", "default"]
+                                .iter()
+                                .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+                                .map(|s| s.to_string())
+                        } else {
+                            None
+                        };
+                        if let Some(rel_str) = rel_opt {
+                            let abs = project_dir.join(rel_str.replace('/', "\\"));
+                            if abs.exists() {
+                                info.android_splash = Some(abs);
                             }
                         }
                     }
@@ -273,7 +378,7 @@ fn replace_ts_field(content: &str, key: &str, new_val: &str) -> Option<String> {
 }
 
 /// 兼容 HBuilderX manifest.json 里可能带的 // 或 /* */ 注释
-fn strip_json_comments(input: &str) -> String {
+pub(crate) fn strip_json_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
@@ -390,6 +495,8 @@ pub struct ProjectProfile {
     pub package_type: PackageType,
     /// 前端资源来源：自动编译源码 / 直接复用已有 dist 资源
     pub resource_source_mode: ResourceSourceMode,
+    /// CPU 架构过滤 (abiFilters)
+    pub abi_preset: AbiPreset,
     /// 签名证书配置
     pub signing: SigningConfig,
 
@@ -406,7 +513,7 @@ pub struct ProjectProfile {
     pub override_version_code: String,
     /// 覆盖应用图标（留空自动用 manifest.json 配置的图标）
     pub override_icon_path: String,
-    /// 覆盖开屏启动图（留空不替换）
+    /// 覆盖开屏启动图（留空优先用 manifest.json 开屏图，否则自动生成白底+图标/名称通用开屏图）
     pub override_splash_path: String,
 }
 
@@ -419,6 +526,7 @@ impl Default for ProjectProfile {
             dcloud_appkey: String::new(),
             package_type: PackageType::Release,
             resource_source_mode: ResourceSourceMode::BuildFromSource,
+            abi_preset: AbiPreset::RealDeviceDual,
             signing: SigningConfig::default(),
             custom_resource_dir: String::new(),
             frontend_build_cmd: String::new(),
@@ -437,6 +545,8 @@ pub struct AppConfig {
     pub global: GlobalSettings,
     pub active_profile_index: usize,
     pub profiles: Vec<ProjectProfile>,
+    /// 首次运行时是否已在桌面创建快捷方式
+    pub desktop_shortcut_created: bool,
 }
 
 impl Default for AppConfig {
@@ -445,6 +555,7 @@ impl Default for AppConfig {
             global: GlobalSettings::default(),
             active_profile_index: 0,
             profiles: vec![ProjectProfile::default()],
+            desktop_shortcut_created: false,
         }
     }
 }

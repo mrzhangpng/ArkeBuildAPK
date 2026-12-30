@@ -1,6 +1,6 @@
 use crate::config::{
-    CertMode, GlobalSettings, ManifestInfo, PackageType, ProjectProfile, ResourceSourceMode,
-    SigningConfig,
+    AbiPreset, CertMode, GlobalSettings, ManifestInfo, PackageType, ProjectProfile,
+    ResourceSourceMode, SigningConfig,
 };
 use crate::env_check::{
     EnvStatus, copy_dir_recursive, find_app_module_dir, hidden_command, write_local_properties,
@@ -13,7 +13,26 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
+
+/// 格式化耗时为易读的中文文本（如 "12.3 秒"、"1 分 23.4 秒"）
+pub fn format_duration(duration: Duration) -> String {
+    let total_secs = duration.as_secs_f64();
+    if total_secs < 60.0 {
+        format!("{total_secs:.1} 秒")
+    } else {
+        let total_whole = duration.as_secs();
+        let hours = total_whole / 3600;
+        let mins = (total_whole % 3600) / 60;
+        let rem_secs = total_secs - (hours * 3600 + mins * 60) as f64;
+        if hours > 0 {
+            format!("{hours} 小时 {mins} 分 {rem_secs:.1} 秒")
+        } else {
+            format!("{mins} 分 {rem_secs:.1} 秒")
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackAction {
@@ -229,6 +248,7 @@ pub fn run_pack(
     action: PackAction,
     mut log: impl FnMut(String),
 ) -> Result<Option<PathBuf>> {
+    let started = Instant::now();
     let is_release = profile.package_type == PackageType::Release
         && profile.signing.cert_mode == CertMode::CustomKeystore;
 
@@ -246,8 +266,16 @@ pub fn run_pack(
     };
     log(format!("========== 开始任务: {title} =========="));
 
-    // 1. 校验编译与签名环境（提前到最开始，避免浪费时间编译后才因密码错误失败）
+    // 1. 校验编译、AppKey 与签名环境（提前到最开始，避免浪费时间编译后才失败）
+    let template_dir = PathBuf::from(global.template_project_path.trim());
+    let app_module_early = find_app_module_dir(&template_dir);
+
     if action == PackAction::BuildApk {
+        let manifest_xml_early = app_module_early
+            .as_ref()
+            .map(|m| m.join("src").join("main").join("AndroidManifest.xml"));
+        validate_dcloud_appkey(&profile.dcloud_appkey, manifest_xml_early.as_deref())?;
+
         if env.jdk_path.is_none() {
             bail!("未检测到 JDK，无法执行 Gradle 编译");
         }
@@ -265,8 +293,7 @@ pub fn run_pack(
     let manifest = ManifestInfo::load_from_project(&project_dir);
 
     // 2. 校验内置模板工程
-    let template_dir = PathBuf::from(global.template_project_path.trim());
-    let app_module = find_app_module_dir(&template_dir).with_context(|| {
+    let app_module = app_module_early.with_context(|| {
         "内置 Android 模板工程未初始化或结构无效，请先展开顶部「离线打包环境设置」选择 DCloud 离线 SDK 并初始化模板工程"
     })?;
 
@@ -332,7 +359,7 @@ pub fn run_pack(
     }
     ensure_gradle_properties(&template_dir)?;
 
-    // 6. 替换 assets/apps/<AppID>/www
+    // 6. 替换 assets/apps/<AppID>/www，并同步修正本地资源内的 www/manifest.json（版本号/应用名/AppID/包名）
     let apps_dir = app_module.join("src").join("main").join("assets").join("apps");
     if apps_dir.exists() {
         for entry in fs::read_dir(&apps_dir)?.flatten() {
@@ -347,15 +374,31 @@ pub fn run_pack(
     copy_dir_recursive(&www_src, &target_www)?;
     log(format!("已同步前端资源到: {}", target_www.display()));
 
-    // 7. 更新 assets/data/dcloud_control.xml
+    if update_www_manifest_json(
+        &target_www,
+        &app_id,
+        &app_name,
+        &version_name,
+        &version_code,
+        &package_name,
+        profile.abi_preset,
+    )? {
+        log(format!(
+            "已同步更新本地资源 www/manifest.json -> id={app_id}, name={app_name}, v{version_name} ({version_code})"
+        ));
+    }
+
+    // 7. 更新 assets/data/dcloud_control.xml（appid + appver）
     let control_xml = app_module
         .join("src")
         .join("main")
         .join("assets")
         .join("data")
         .join("dcloud_control.xml");
-    update_dcloud_control_xml(&control_xml, &app_id)?;
-    log(format!("已更新 dcloud_control.xml -> appid={app_id}"));
+    update_dcloud_control_xml(&control_xml, &app_id, &version_name)?;
+    log(format!(
+        "已更新 dcloud_control.xml -> appid={app_id}, appver={version_name}"
+    ));
 
     // 8. 更新 strings.xml (app_name)
     let strings_xml = app_module
@@ -366,24 +409,58 @@ pub fn run_pack(
         .join("strings.xml");
     update_strings_xml(&strings_xml, &app_name)?;
 
-    // 9. 更新 AndroidManifest.xml (dcloud_appkey)
-    let manifest_xml = app_module.join("src").join("main").join("AndroidManifest.xml");
-    if !profile.dcloud_appkey.trim().is_empty() {
-        update_manifest_appkey(&manifest_xml, profile.dcloud_appkey.trim())?;
-        log("已更新 AndroidManifest.xml 中的 dcloud_appkey".to_string());
-    }
-
-    // 10. 更新 app/build.gradle (applicationId / versionCode / versionName / signingConfigs)
+    // 9. 更新 app/build.gradle (namespace / applicationId / apk.applicationId / versionCode / versionName / signingConfigs)
     let build_gradle = app_module.join("build.gradle");
+    let old_namespace = read_gradle_namespace(&build_gradle);
+    let mut old_packages: Vec<String> = vec![
+        "com.android.HelloH5".to_string(),
+        "com.HBuilder.integrate".to_string(),
+    ];
+    if let Some(old_ns) = old_namespace {
+        if !old_ns.is_empty() && !old_packages.iter().any(|p| p == &old_ns) {
+            old_packages.push(old_ns);
+        }
+    }
+    let old_pkg_refs: Vec<&str> = old_packages.iter().map(|s| s.as_str()).collect();
+
     update_build_gradle(
         &build_gradle,
         &package_name,
         &version_name,
         &version_code,
+        profile.abi_preset,
         &profile.signing,
         is_release,
         &mut log,
     )?;
+
+    // 10. 更新 AndroidManifest.xml (dcloud_appkey + 包名/旧包名权限/版本号) 与 Java wxapi 包路径
+    let manifest_xml = app_module.join("src").join("main").join("AndroidManifest.xml");
+    if !profile.dcloud_appkey.trim().is_empty() {
+        update_manifest_appkey(&manifest_xml, profile.dcloud_appkey.trim())?;
+        log("已更新 AndroidManifest.xml 中的 dcloud_appkey".to_string());
+    } else if !has_valid_manifest_appkey(&manifest_xml) {
+        log("[警告] 未填写 DCloud AppKey，AndroidManifest.xml 仍为默认占位值，直接打包安装将报错".to_string());
+    }
+
+    if update_manifest_metadata(
+        &manifest_xml,
+        &package_name,
+        &version_name,
+        &version_code,
+        &old_pkg_refs,
+    )? {
+        log(format!(
+            "已同步更新 AndroidManifest.xml 中的包名与版本配置 -> {package_name}"
+        ));
+    }
+
+    let moved_java = migrate_template_java_packages(&app_module, &package_name, &old_pkg_refs, &mut log)?;
+    if moved_java > 0 {
+        log(format!(
+            "已将模板中 {moved_java} 个 Java 类包名同步迁移至 {package_name}"
+        ));
+    }
 
     // 11. 替换应用图标：优先手动覆盖，其次自动使用 manifest.json 中配置的 Android 图标
     if !profile.override_icon_path.trim().is_empty() {
@@ -395,16 +472,54 @@ pub fn run_pack(
         replace_app_icons_from_manifest(&app_module, &manifest.android_icons, &mut log)?;
     }
 
-    // 12. 可选：替换开屏启动图
+    // 12. 替换开屏启动图：手动覆盖 > manifest.json 配置 > 自动生成「白底 + 应用图标/名称」通用开屏页
     if !profile.override_splash_path.trim().is_empty() {
         let splash_src = PathBuf::from(profile.override_splash_path.trim());
         if splash_src.exists() {
-            replace_splash_image(&app_module, &splash_src, &mut log)?;
+            crate::splash::apply_custom_splash(&app_module, &splash_src, "手动覆盖开屏图", &mut log)?;
+        } else {
+            bail!("指定的开屏启动图文件不存在: {}", splash_src.display());
         }
+    } else if let Some(manifest_splash) = &manifest.android_splash {
+        crate::splash::apply_custom_splash(
+            &app_module,
+            manifest_splash,
+            "manifest.json 开屏图",
+            &mut log,
+        )?;
+    } else {
+        let splash_icon = if !profile.override_icon_path.trim().is_empty()
+            && Path::new(profile.override_icon_path.trim()).exists()
+        {
+            Some(PathBuf::from(profile.override_icon_path.trim()))
+        } else if let Some(best) = &manifest.best_icon_path {
+            Some(best.clone())
+        } else {
+            ["drawable-xxxhdpi", "drawable-xxhdpi", "drawable-xhdpi"]
+                .iter()
+                .map(|d| {
+                    app_module
+                        .join("src")
+                        .join("main")
+                        .join("res")
+                        .join(d)
+                        .join("icon.png")
+                })
+                .find(|p| p.exists())
+        };
+        crate::splash::generate_common_splash(
+            &app_module,
+            splash_icon.as_deref(),
+            &app_name,
+            &mut log,
+        )?;
     }
 
     if action == PackAction::SyncOnly {
-        log("========== 资源与配置同步完成 ==========".to_string());
+        log(format!(
+            "========== 资源与配置同步完成（总耗时 {}） ==========",
+            format_duration(started.elapsed())
+        ));
         return Ok(None);
     }
 
@@ -467,7 +582,10 @@ pub fn run_pack(
 
     fs::copy(&built_apk, &dest_apk)?;
     log(format!("APK 已输出: {}", dest_apk.display()));
-    log("========== 打包全部完成 ==========".to_string());
+    log(format!(
+        "========== 打包全部完成（总耗时 {}） ==========",
+        format_duration(started.elapsed())
+    ));
 
     Ok(Some(dest_apk))
 }
@@ -550,10 +668,20 @@ pub fn verify_keystore_signing(
     }
     let cert_detail = String::from_utf8_lossy(&out2.stdout);
     let mut fingerprints = Vec::new();
+    let mut has_md5 = false;
     for line in cert_detail.lines() {
         let t = line.trim();
-        if t.starts_with("MD5:") || t.starts_with("SHA1:") || t.starts_with("SHA256:") {
+        if t.starts_with("MD5:") {
+            has_md5 = true;
             fingerprints.push(t.to_string());
+        } else if t.starts_with("SHA1:") || t.starts_with("SHA256:") {
+            fingerprints.push(t.to_string());
+        }
+    }
+    // JDK 17+ 的 keytool -list -v 默认不再输出 MD5，这里通过导出 DER + certutil 补齐 MD5
+    if !has_md5 {
+        if let Some(md5) = compute_keystore_cert_md5(keytool, ks_path, alias, store_pw) {
+            fingerprints.insert(0, format!("MD5: {md5}"));
         }
     }
 
@@ -602,31 +730,133 @@ pub fn verify_keystore_signing(
     Ok(())
 }
 
-fn update_dcloud_control_xml(path: &Path, app_id: &str) -> Result<()> {
+fn update_www_manifest_json(
+    www_dir: &Path,
+    app_id: &str,
+    app_name: &str,
+    version_name: &str,
+    version_code: &str,
+    package_name: &str,
+    abi_preset: AbiPreset,
+) -> Result<bool> {
+    let manifest_path = www_dir.join("manifest.json");
+    if !manifest_path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&manifest_path)?;
+    let cleaned = crate::config::strip_json_comments(&raw);
+    let mut val: serde_json::Value = serde_json::from_str(&cleaned)
+        .with_context(|| format!("解析本地资源 manifest.json 失败: {}", manifest_path.display()))?;
+
+    let Some(root) = val.as_object_mut() else {
+        return Ok(false);
+    };
+
+    root.insert("id".to_string(), serde_json::Value::String(app_id.to_string()));
+    if root.contains_key("appid") {
+        root.insert("appid".to_string(), serde_json::Value::String(app_id.to_string()));
+    }
+    root.insert("name".to_string(), serde_json::Value::String(app_name.to_string()));
+
+    // DCloud 本地资源 manifest.json 的核心版本字段：version.name 与 version.code
+    let version_entry = root
+        .entry("version".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(ver_obj) = version_entry.as_object_mut() {
+        ver_obj.insert(
+            "name".to_string(),
+            serde_json::Value::String(version_name.to_string()),
+        );
+        ver_obj.insert(
+            "code".to_string(),
+            serde_json::Value::String(version_code.to_string()),
+        );
+    } else {
+        *version_entry = serde_json::json!({
+            "name": version_name,
+            "code": version_code,
+        });
+    }
+
+    // 兼容部分构建产物顶层仍带 versionName / versionCode 的情况
+    if root.contains_key("versionName") {
+        root.insert(
+            "versionName".to_string(),
+            serde_json::Value::String(version_name.to_string()),
+        );
+    }
+    if root.contains_key("versionCode") {
+        root.insert(
+            "versionCode".to_string(),
+            serde_json::Value::String(version_code.to_string()),
+        );
+    }
+
+    // 若存在 plus.distribute.google.package 或 app-plus.distribute.android.package，同步包名
+    if let Some(pkg_slot) = val.pointer_mut("/plus/distribute/google/package") {
+        *pkg_slot = serde_json::Value::String(package_name.to_string());
+    }
+    if let Some(pkg_slot) = val.pointer_mut("/app-plus/distribute/android/package") {
+        *pkg_slot = serde_json::Value::String(package_name.to_string());
+    }
+
+    // 同步 abiFilters 到本地资源 manifest.json（若节点存在）
+    let abi_json = serde_json::Value::Array(
+        abi_preset
+            .abi_list()
+            .iter()
+            .map(|a| serde_json::Value::String((*a).to_string()))
+            .collect(),
+    );
+    if let Some(abi_slot) = val.pointer_mut("/plus/distribute/google/abiFilters") {
+        *abi_slot = abi_json.clone();
+    }
+    if let Some(abi_slot) = val.pointer_mut("/app-plus/distribute/android/abiFilters") {
+        *abi_slot = abi_json;
+    }
+
+    let formatted = serde_json::to_string_pretty(&val)?;
+    fs::write(&manifest_path, formatted)?;
+    Ok(true)
+}
+
+fn update_dcloud_control_xml(path: &Path, app_id: &str, version_name: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     if path.exists() {
         let content = fs::read_to_string(path)?;
-        let re = Regex::new(r#"appid="[^"]*""#)?;
-        let updated = if re.is_match(&content) {
-            re.replace_all(&content, format!(r#"appid="{app_id}""#))
-                .to_string()
+        let re_id = Regex::new(r#"appid="[^"]*""#)?;
+        let re_ver = Regex::new(r#"appver="[^"]*""#)?;
+        let updated = if re_id.is_match(&content) {
+            let mut s = re_id
+                .replace_all(&content, format!(r#"appid="{app_id}""#))
+                .to_string();
+            if re_ver.is_match(&s) {
+                s = re_ver
+                    .replace_all(&s, format!(r#"appver="{version_name}""#))
+                    .to_string();
+            } else {
+                s = re_id
+                    .replace_all(&s, format!(r#"appid="{app_id}" appver="{version_name}""#))
+                    .to_string();
+            }
+            s
         } else {
-            default_dcloud_control_xml(app_id)
+            default_dcloud_control_xml(app_id, version_name)
         };
         fs::write(path, updated)?;
     } else {
-        fs::write(path, default_dcloud_control_xml(app_id))?;
+        fs::write(path, default_dcloud_control_xml(app_id, version_name))?;
     }
     Ok(())
 }
 
-fn default_dcloud_control_xml(app_id: &str) -> String {
+fn default_dcloud_control_xml(app_id: &str, version_name: &str) -> String {
     format!(
         r#"<hbuilder version="1.9.9.81900">
     <apps>
-        <app appid="{app_id}" appver=""/>
+        <app appid="{app_id}" appver="{version_name}"/>
     </apps>
 </hbuilder>
 "#
@@ -657,16 +887,140 @@ fn update_strings_xml(path: &Path, app_name: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_placeholder_appkey(val: &str) -> bool {
+    let t = val.trim();
+    t.is_empty()
+        || t.contains("dev.dcloud.net.cn")
+        || t.contains("申请签名")
+        || t.contains("请填写")
+        || t.contains("appkey")
+}
+
+fn read_manifest_appkey(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let re_a = Regex::new(
+        r#"<meta-data\b[^>]*\bandroid:name="dcloud_appkey"[^>]*\bandroid:value="([^"]*)"[^>]*/?>"#,
+    )
+    .ok()?;
+    if let Some(v) = re_a
+        .captures(&content)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+    {
+        return Some(v);
+    }
+    let re_b = Regex::new(
+        r#"<meta-data\b[^>]*\bandroid:value="([^"]*)"[^>]*\bandroid:name="dcloud_appkey"[^>]*/?>"#,
+    )
+    .ok()?;
+    re_b.captures(&content)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn has_valid_manifest_appkey(path: &Path) -> bool {
+    read_manifest_appkey(path).is_some_and(|v| !is_placeholder_appkey(&v))
+}
+
+pub fn validate_dcloud_appkey(appkey: &str, manifest_xml: Option<&Path>) -> Result<()> {
+    let trimmed = appkey.trim();
+    if trimmed.is_empty() {
+        if let Some(path) = manifest_xml {
+            if has_valid_manifest_appkey(path) {
+                return Ok(());
+            }
+        }
+        bail!(
+            "未填写 DCloud AppKey！离线打包必须在 DCloud 开发者中心 (https://dev.dcloud.net.cn/) 申请 Android 离线打包 AppKey 并填入界面，否则安装后打开会提示「未配置 appkey 或配置错误」（可先点击「校验密码」获取证书 MD5/SHA1/SHA256 指纹）"
+        );
+    }
+    if is_placeholder_appkey(trimmed) {
+        bail!("DCloud AppKey 不能为默认占位文字，请填写从 https://dev.dcloud.net.cn/ 申请到的真实 AppKey");
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        bail!("DCloud AppKey 中包含空格或换行符，请检查粘贴内容");
+    }
+    Ok(())
+}
+
+fn compute_keystore_cert_md5(
+    keytool: &Path,
+    ks_path: &str,
+    alias: &str,
+    store_pw: &str,
+) -> Option<String> {
+    let tmp_cer = std::env::temp_dir().join(format!(
+        "hbx_cert_{}_{}.der",
+        std::process::id(),
+        Local::now().timestamp_millis()
+    ));
+    let _ = fs::remove_file(&tmp_cer);
+
+    let exported = hidden_command(keytool)
+        .args([
+            "-exportcert",
+            "-keystore",
+            ks_path,
+            "-alias",
+            alias,
+            "-storepass",
+            store_pw,
+            "-file",
+            &tmp_cer.to_string_lossy(),
+        ])
+        .output()
+        .ok()?;
+    if !exported.status.success() || !tmp_cer.exists() {
+        let _ = fs::remove_file(&tmp_cer);
+        return None;
+    }
+
+    let hash_out = hidden_command("certutil")
+        .args(["-hashfile", &tmp_cer.to_string_lossy(), "MD5"])
+        .output()
+        .ok();
+    let _ = fs::remove_file(&tmp_cer);
+
+    let out = hash_out?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let clean: String = line
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if clean.len() == 32 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            let upper = clean.to_ascii_uppercase();
+            let colon_sep = upper
+                .as_bytes()
+                .chunks(2)
+                .map(|c| std::str::from_utf8(c).unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join(":");
+            return Some(colon_sep);
+        }
+    }
+    None
+}
+
 fn update_manifest_appkey(path: &Path, appkey: &str) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
     let content = fs::read_to_string(path)?;
-    let re = Regex::new(
-        r#"(<meta-data\s+android:name="dcloud_appkey"\s+android:value=")[^"]*(")"#,
+    let re_a = Regex::new(
+        r#"(<meta-data\b[^>]*\bandroid:name="dcloud_appkey"[^>]*\bandroid:value=")[^"]*("[^>]*/?>)"#,
     )?;
-    let updated = if re.is_match(&content) {
-        re.replace(&content, format!("${{1}}{appkey}${{2}}"))
+    let re_b = Regex::new(
+        r#"(<meta-data\b[^>]*\bandroid:value=")[^"]*("[^>]*\bandroid:name="dcloud_appkey"[^>]*/?>)"#,
+    )?;
+    let updated = if re_a.is_match(&content) {
+        re_a.replace_all(&content, format!("${{1}}{appkey}${{2}}"))
+            .to_string()
+    } else if re_b.is_match(&content) {
+        re_b.replace_all(&content, format!("${{1}}{appkey}${{2}}"))
             .to_string()
     } else {
         content.replace(
@@ -680,11 +1034,227 @@ fn update_manifest_appkey(path: &Path, appkey: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_valid_java_package(pkg: &str) -> bool {
+    let parts: Vec<&str> = pkg.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    parts.iter().all(|seg| {
+        let mut chars = seg.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            }
+            _ => false,
+        }
+    })
+}
+
+fn read_gradle_namespace(path: &Path) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    let re = Regex::new(r#"(?m)^\s*namespace\s*=?\s*["']([^"']+)["']"#).ok()?;
+    re.captures(&content)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn update_manifest_metadata(
+    path: &Path,
+    package_name: &str,
+    version_name: &str,
+    version_code: &str,
+    old_packages: &[&str],
+) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let original = fs::read_to_string(path)?;
+    let mut updated = original.clone();
+
+    // 1. 若 <manifest ...> 标签上存在 package="..."（旧版 AGP 模板），同步替换
+    let re_manifest_pkg = Regex::new(r#"(<manifest\b[^>]*\bpackage=")[^"]*(")"#)?;
+    if re_manifest_pkg.is_match(&updated) {
+        updated = re_manifest_pkg
+            .replace(&updated, format!("${{1}}{package_name}${{2}}"))
+            .to_string();
+    }
+
+    // 2. 若 <manifest ...> 标签上存在 android:versionCode / android:versionName，同步替换
+    let re_manifest_vc = Regex::new(r#"(<manifest\b[^>]*\bandroid:versionCode=")[^"]*(")"#)?;
+    if re_manifest_vc.is_match(&updated) {
+        updated = re_manifest_vc
+            .replace(&updated, format!("${{1}}{version_code}${{2}}"))
+            .to_string();
+    }
+    let re_manifest_vn = Regex::new(r#"(<manifest\b[^>]*\bandroid:versionName=")[^"]*(")"#)?;
+    if re_manifest_vn.is_match(&updated) {
+        updated = re_manifest_vn
+            .replace(&updated, format!("${{1}}{version_name}${{2}}"))
+            .to_string();
+    }
+
+    // 3. 替换模板遗留包名（如 com.HBuilder.integrate / com.android.HelloH5 / 上一次打包的旧包名）
+    for old_pkg in old_packages {
+        let old_pkg = old_pkg.trim();
+        if old_pkg.is_empty() || old_pkg == package_name {
+            continue;
+        }
+        let escaped = regex::escape(old_pkg);
+        // 匹配作为包名前缀（后跟 .）或完整引号值的旧包名
+        let re_prefix = Regex::new(&format!(r#"\b{escaped}\."#))?;
+        updated = re_prefix
+            .replace_all(&updated, format!("{package_name}."))
+            .to_string();
+
+        let re_exact = Regex::new(&format!(r#""{escaped}""#))?;
+        updated = re_exact
+            .replace_all(&updated, format!(r#""{package_name}""#))
+            .to_string();
+    }
+
+    if updated != original {
+        fs::write(path, updated)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn migrate_template_java_packages(
+    app_module: &Path,
+    new_package: &str,
+    old_packages: &[&str],
+    log: &mut impl FnMut(String),
+) -> Result<usize> {
+    if !is_valid_java_package(new_package) {
+        log(format!(
+            "[提示] 包名「{new_package}」不符合标准 Java 包名格式，跳过模板 Java 类包路径迁移"
+        ));
+        return Ok(0);
+    }
+
+    let java_root = app_module.join("src").join("main").join("java");
+    if !java_root.exists() {
+        return Ok(0);
+    }
+
+    let re_pkg = Regex::new(r#"(?m)^(\s*package\s+)([a-zA-Z_][a-zA-Z0-9_.]*)(\s*;)"#)?;
+    let java_files: Vec<PathBuf> = WalkDir::new(&java_root)
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("java"))
+        })
+        .map(|e| e.path().to_path_buf())
+        .collect();
+
+    let mut migrated = 0usize;
+
+    for file_path in java_files {
+        let content = match fs::read_to_string(&file_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let Some(caps) = re_pkg.captures(&content) else {
+            continue;
+        };
+        let current_pkg = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+        if current_pkg.is_empty() {
+            continue;
+        }
+
+        // 计算目标包名：匹配 old_packages 前缀，或兜底匹配任意 *.wxapi 回调类
+        let matched_new_pkg: Option<(String, String)> = old_packages
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .find_map(|old_pkg| {
+                let old_pkg = old_pkg.trim();
+                if current_pkg == old_pkg {
+                    Some((old_pkg.to_string(), new_package.to_string()))
+                } else if let Some(rest) = current_pkg.strip_prefix(&format!("{old_pkg}.")) {
+                    Some((old_pkg.to_string(), format!("{new_package}.{rest}")))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if let Some(base) = current_pkg.strip_suffix(".wxapi") {
+                    if base != new_package {
+                        return Some((base.to_string(), format!("{new_package}.wxapi")));
+                    }
+                }
+                None
+            });
+
+        let Some((matched_old_base, target_pkg)) = matched_new_pkg else {
+            continue;
+        };
+
+        let target_rel_dir = target_pkg.replace('.', "\\");
+        let file_name = match file_path.file_name() {
+            Some(n) => n.to_os_string(),
+            None => continue,
+        };
+        let target_path = java_root.join(&target_rel_dir).join(&file_name);
+
+        let mut new_content = re_pkg
+            .replace(&content, format!("${{1}}{target_pkg}${{3}}"))
+            .to_string();
+        if matched_old_base != new_package {
+            let escaped = regex::escape(&matched_old_base);
+            let re_imp = Regex::new(&format!(r#"(?m)^(\s*import\s+){escaped}\."#))?;
+            new_content = re_imp
+                .replace_all(&new_content, format!("${{1}}{new_package}."))
+                .to_string();
+        }
+
+        let same_path = target_path == file_path;
+        if same_path && new_content == content {
+            continue;
+        }
+
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target_path, new_content)?;
+
+        if !same_path {
+            let _ = fs::remove_file(&file_path);
+            prune_empty_dirs(file_path.parent(), &java_root);
+        }
+        migrated += 1;
+    }
+
+    Ok(migrated)
+}
+
+fn prune_empty_dirs(mut dir: Option<&Path>, stop_root: &Path) {
+    while let Some(d) = dir {
+        if d == stop_root || !d.starts_with(stop_root) {
+            break;
+        }
+        let is_empty = fs::read_dir(d)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = fs::remove_dir(d);
+            dir = d.parent();
+        } else {
+            break;
+        }
+    }
+}
+
 fn update_build_gradle(
     path: &Path,
     package_name: &str,
     version_name: &str,
     version_code: &str,
+    abi_preset: AbiPreset,
     signing: &SigningConfig,
     inject_release_signing: bool,
     log: &mut impl FnMut(String),
@@ -693,6 +1263,16 @@ fn update_build_gradle(
         bail!("未找到 app/build.gradle: {}", path.display());
     }
     let mut content = fs::read_to_string(path)?;
+
+    // 同步替换 AGP 8+ 的 namespace
+    if is_valid_java_package(package_name) {
+        let re_ns = Regex::new(r#"(?m)^(\s*namespace\s*=?\s*)["'][^"']+["']"#)?;
+        if re_ns.is_match(&content) {
+            content = re_ns
+                .replace(&content, format!(r#"${{1}}"{package_name}""#))
+                .to_string();
+        }
+    }
 
     let re_app_id = Regex::new(r#"(applicationId\s*=?\s*)["'][^"']+["']"#)?;
     if re_app_id.is_match(&content) {
@@ -724,6 +1304,33 @@ fn update_build_gradle(
             .replace(&content, format!(r#"${{1}}"{version_name}""#))
             .to_string();
     }
+
+    // 同步替换 ndk { abiFilters ... } CPU 架构配置
+    let abi_list = abi_preset.abi_list();
+    let abi_groovy = abi_list
+        .iter()
+        .map(|a| format!("'{a}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let re_abi = Regex::new(r#"(?m)^(\s*abiFilters\s+)[^\r\n]+"#)?;
+    if re_abi.is_match(&content) {
+        content = re_abi
+            .replace_all(&content, format!("${{1}}{abi_groovy}"))
+            .to_string();
+    } else if re_vn.is_match(&content) {
+        content = re_vn
+            .replace(
+                &content,
+                format!(
+                    "${{1}}\"{version_name}\"\n        ndk {{\n            abiFilters {abi_groovy}\n        }}"
+                ),
+            )
+            .to_string();
+    }
+    log(format!(
+        "已配置 CPU 架构 (abiFilters): {}",
+        abi_list.join(", ")
+    ));
 
     let marker_start = "// >>> HBX_PACKER_SIGNING_START";
     let marker_end = "// <<< HBX_PACKER_SIGNING_END";
@@ -862,39 +1469,6 @@ fn replace_app_icons_from_single(
     Ok(())
 }
 
-fn replace_splash_image(
-    app_module: &Path,
-    splash_src: &Path,
-    log: &mut impl FnMut(String),
-) -> Result<()> {
-    let res_dir = app_module.join("src").join("main").join("res");
-    let mut replaced = 0usize;
-    for folder in ["drawable-xxhdpi", "drawable-xhdpi", "drawable"] {
-        let dir = res_dir.join(folder);
-        let target = dir.join("splash.png");
-        if target.exists() {
-            if let Ok(img) = image::open(splash_src) {
-                img.save(&target)?;
-            } else {
-                fs::copy(splash_src, &target)?;
-            }
-            replaced += 1;
-        }
-    }
-    if replaced == 0 {
-        let dir = res_dir.join("drawable-xxhdpi");
-        fs::create_dir_all(&dir)?;
-        if let Ok(img) = image::open(splash_src) {
-            img.save(dir.join("splash.png"))?;
-        } else {
-            fs::copy(splash_src, dir.join("splash.png"))?;
-        }
-        replaced = 1;
-    }
-    log(format!("已替换 {replaced} 处开屏启动图 (splash.png)"));
-    Ok(())
-}
-
 fn ensure_gradle_properties(template_dir: &Path) -> Result<()> {
     let props_path = template_dir.join("gradle.properties");
     let mut content = if props_path.exists() {
@@ -1011,4 +1585,160 @@ fn sanitize_filename(name: &str) -> String {
             _ => c,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syncs_version_and_package_across_local_resources() {
+        let root = std::env::temp_dir().join(format!(
+            "hbx_packer_sync_test_{}",
+            Local::now().timestamp_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let app_module = root.join("app");
+        let www_dir = app_module
+            .join("src")
+            .join("main")
+            .join("assets")
+            .join("apps")
+            .join("__UNI__NEW")
+            .join("www");
+        let data_dir = app_module.join("src").join("main").join("assets").join("data");
+        let java_wx = app_module
+            .join("src")
+            .join("main")
+            .join("java")
+            .join("com")
+            .join("android")
+            .join("HelloH5")
+            .join("wxapi");
+        fs::create_dir_all(&www_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&java_wx).unwrap();
+
+        // 1. www/manifest.json
+        fs::write(
+            www_dir.join("manifest.json"),
+            r#"{"id":"__UNI__OLD","name":"OldApp","version":{"name":"1.0.0","code":"100"},"plus":{"distribute":{"google":{"abiFilters":["x86"]}}}}"#,
+        )
+        .unwrap();
+        assert!(
+            update_www_manifest_json(
+                &www_dir,
+                "__UNI__NEW",
+                "EasyMES",
+                "6.9.0",
+                "690",
+                "uni.UNI3042F00",
+                AbiPreset::Arm64Only,
+            )
+            .unwrap()
+        );
+        let m: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(www_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(m["id"], "__UNI__NEW");
+        assert_eq!(m["name"], "EasyMES");
+        assert_eq!(m["version"]["name"], "6.9.0");
+        assert_eq!(m["version"]["code"], "690");
+        assert_eq!(m["plus"]["distribute"]["google"]["abiFilters"], serde_json::json!(["arm64-v8a"]));
+
+        // 2. dcloud_control.xml
+        let ctrl = data_dir.join("dcloud_control.xml");
+        fs::write(
+            &ctrl,
+            r#"<hbuilder><apps><app appid="__UNI__OLD" appver=""/></apps></hbuilder>"#,
+        )
+        .unwrap();
+        update_dcloud_control_xml(&ctrl, "__UNI__NEW", "6.9.0").unwrap();
+        let ctrl_txt = fs::read_to_string(&ctrl).unwrap();
+        assert!(ctrl_txt.contains(r#"appid="__UNI__NEW""#));
+        assert!(ctrl_txt.contains(r#"appver="6.9.0""#));
+
+        // 3. app/build.gradle
+        let gradle = app_module.join("build.gradle");
+        fs::write(
+            &gradle,
+            "android {\n    namespace 'com.android.HelloH5'\n    defaultConfig {\n        applicationId \"com.android.HelloH5\"\n        versionCode 1\n        versionName \"1.0\"\n        ndk {\n            abiFilters 'x86', 'armeabi-v7a', 'arm64-v8a'\n        }\n        manifestPlaceholders = [\n            \"apk.applicationId\": \"com.android.HelloH5\"\n        ]\n    }\n}\n",
+        )
+        .unwrap();
+        let old_ns = read_gradle_namespace(&gradle);
+        assert_eq!(old_ns.as_deref(), Some("com.android.HelloH5"));
+        let mut logs = Vec::new();
+        update_build_gradle(
+            &gradle,
+            "uni.UNI3042F00",
+            "6.9.0",
+            "690",
+            AbiPreset::Arm64Only,
+            &SigningConfig::default(),
+            false,
+            &mut |s| logs.push(s),
+        )
+        .unwrap();
+        let gradle_txt = fs::read_to_string(&gradle).unwrap();
+        assert!(gradle_txt.contains(r#"namespace "uni.UNI3042F00""#));
+        assert!(gradle_txt.contains(r#"applicationId "uni.UNI3042F00""#));
+        assert!(gradle_txt.contains(r#""apk.applicationId": "uni.UNI3042F00""#));
+        assert!(gradle_txt.contains("versionCode 690"));
+        assert!(gradle_txt.contains(r#"versionName "6.9.0""#));
+        assert!(gradle_txt.contains("abiFilters 'arm64-v8a'"));
+        assert!(!gradle_txt.contains("'x86'"));
+
+        // 4. AndroidManifest.xml
+        let manifest_xml = app_module.join("src").join("main").join("AndroidManifest.xml");
+        fs::write(
+            &manifest_xml,
+            r#"<manifest package="com.android.HelloH5" android:versionCode="1" android:versionName="1.0"><uses-permission android:name="com.HBuilder.integrate.permission.MIPUSH_RECEIVE"/></manifest>"#,
+        )
+        .unwrap();
+        assert!(
+            update_manifest_metadata(
+                &manifest_xml,
+                "uni.UNI3042F00",
+                "6.9.0",
+                "690",
+                &["com.android.HelloH5", "com.HBuilder.integrate"],
+            )
+            .unwrap()
+        );
+        let mf_txt = fs::read_to_string(&manifest_xml).unwrap();
+        assert!(mf_txt.contains(r#"package="uni.UNI3042F00""#));
+        assert!(mf_txt.contains(r#"android:versionCode="690""#));
+        assert!(mf_txt.contains(r#"android:versionName="6.9.0""#));
+        assert!(mf_txt.contains(r#"uni.UNI3042F00.permission.MIPUSH_RECEIVE"#));
+        assert!(!mf_txt.contains("com.HBuilder.integrate"));
+        assert!(!mf_txt.contains("com.android.HelloH5"));
+
+        // 5. Java wxapi package migration
+        fs::write(
+            java_wx.join("WXEntryActivity.java"),
+            "package com.android.HelloH5.wxapi;\npublic class WXEntryActivity {}\n",
+        )
+        .unwrap();
+        let moved = migrate_template_java_packages(
+            &app_module,
+            "uni.UNI3042F00",
+            &["com.android.HelloH5", "com.HBuilder.integrate"],
+            &mut |s| logs.push(s),
+        )
+        .unwrap();
+        assert_eq!(moved, 1);
+        let new_java = app_module
+            .join("src")
+            .join("main")
+            .join("java")
+            .join("uni")
+            .join("UNI3042F00")
+            .join("wxapi")
+            .join("WXEntryActivity.java");
+        assert!(new_java.exists());
+        assert!(!java_wx.exists());
+        let new_java_txt = fs::read_to_string(&new_java).unwrap();
+        assert!(new_java_txt.contains("package uni.UNI3042F00.wxapi;"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
