@@ -531,10 +531,11 @@ pub fn verify_keystore_signing(
         bail!("证书库密码不正确，或证书文件已损坏（请检查密码大小写及前后空格）");
     }
 
-    // 步骤 2：校验证书别名是否存在
+    // 步骤 2：校验证书别名是否存在，并顺便提取 MD5 / SHA1 / SHA256 方便去 DCloud 申请 AppKey
     let out2 = hidden_command(keytool)
         .args([
             "-list",
+            "-v",
             "-keystore",
             ks_path,
             "-alias",
@@ -546,6 +547,14 @@ pub fn verify_keystore_signing(
         .context("执行 keytool 校验证书别名失败")?;
     if !out2.status.success() {
         bail!("证书库密码正确，但找不到别名「{alias}」（请检查证书别名拼写和大小写）");
+    }
+    let cert_detail = String::from_utf8_lossy(&out2.stdout);
+    let mut fingerprints = Vec::new();
+    for line in cert_detail.lines() {
+        let t = line.trim();
+        if t.starts_with("MD5:") || t.starts_with("SHA1:") || t.starts_with("SHA256:") {
+            fingerprints.push(t.to_string());
+        }
     }
 
     // 步骤 3：通过导出到临时文件只读校验私钥密码（不修改原证书）
@@ -587,6 +596,9 @@ pub fn verify_keystore_signing(
     }
 
     log(format!("签名证书校验通过 (alias={alias})"));
+    for fp in fingerprints {
+        log(format!("  证书指纹 -> {fp}"));
+    }
     Ok(())
 }
 
@@ -686,6 +698,14 @@ fn update_build_gradle(
     if re_app_id.is_match(&content) {
         content = re_app_id
             .replace(&content, format!(r#"${{1}}"{package_name}""#))
+            .to_string();
+    }
+
+    // 同步替换 manifestPlaceholders 中的 "apk.applicationId"
+    let re_placeholder_id = Regex::new(r#"("apk\.applicationId"\s*:\s*)["'][^"']+["']"#)?;
+    if re_placeholder_id.is_match(&content) {
+        content = re_placeholder_id
+            .replace_all(&content, format!(r#"${{1}}"{package_name}""#))
             .to_string();
     }
 
