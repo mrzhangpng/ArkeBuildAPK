@@ -72,7 +72,7 @@ pub struct ReleaseNotes {
     pub sections: &'static [ChangeSection],
 }
 
-const V0_1_4_FEATURES: &[ChangeItem] = &[
+const V0_1_5_FEATURES: &[ChangeItem] = &[
     ChangeItem {
         title: "自动同步 Android 权限与特性",
         description: "打包前自动从前端 manifest.json 与原生插件声明中收集权限，并按模块（扫码/相机、蓝牙、指纹）补齐基础权限，幂等写入 AndroidManifest.xml。",
@@ -95,7 +95,7 @@ const V0_1_4_FEATURES: &[ChangeItem] = &[
     },
 ];
 
-const V0_1_4_FIXES: &[ChangeItem] = &[
+const V0_1_5_FIXES: &[ChangeItem] = &[
     ChangeItem {
         title: "修复默认包名与模板选择异常",
         description: "修正离线打包流程中的默认包名回退逻辑以及模板工程目录选择判定问题。",
@@ -117,17 +117,17 @@ pub const CURRENT_RELEASE: ReleaseNotes = ReleaseNotes {
     version: APP_VERSION,
     released_at: "2026-12-31",
     summaries: &[
-        "v0.1.4 新增 Android 权限与硬件特性自动同步、应用内更新内容弹窗，以及基于 GitHub Releases 的在线检查更新与一键自更新能力。",
+        "v0.1.5 新增 Android 权限与硬件特性自动同步、应用内更新内容弹窗，以及基于 GitHub Releases 的在线检查更新与一键自更新能力。",
         "同时汇总近期稳定性修复（默认包名回退、模板目录选择、文件选择框独立子进程防闪退等）。升级后本弹窗仅自动显示一次，之后可点击右上角版本号随时查看。",
     ],
     sections: &[
         ChangeSection {
             kind: ChangeKind::Feature,
-            items: V0_1_4_FEATURES,
+            items: V0_1_5_FEATURES,
         },
         ChangeSection {
             kind: ChangeKind::Fix,
-            items: V0_1_4_FIXES,
+            items: V0_1_5_FIXES,
         },
     ],
 };
