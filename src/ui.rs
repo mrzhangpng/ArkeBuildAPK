@@ -1,3 +1,4 @@
+use crate::changelog::{APP_NAME, APP_VERSION, CURRENT_RELEASE, GITHUB_REPO_URL};
 use crate::config::{
     AbiPreset, AppConfig, CertMode, ManifestInfo, PackageType, ProjectProfile, ResourceSourceMode,
     app_base_dir, normalize_path,
@@ -6,10 +7,14 @@ use crate::env_check::{EnvStatus, detect_environment, init_template_from_offline
 use crate::packer::{
     PackAction, format_duration, generate_keystore, run_pack, verify_keystore_signing,
 };
+use crate::updater::{
+    RemoteRelease, UpdateCheckResult, UpdateEvent, apply_update_and_restart, check_latest_release,
+    download_release_asset, format_bytes, parse_release_body_lines,
+};
 use chrono::Local;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, prelude::*, px, rgb,
+    App, AppContext, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement,
+    Render, SharedString, Styled, Subscription, Window, div, img, prelude::*, px, rgb, rgba,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
@@ -46,6 +51,15 @@ pub struct PackerApp {
     // 折叠区状态
     show_env_settings: bool,
     show_advanced_override: bool,
+    // 更新内容弹窗 & 在线更新状态
+    show_changelog_modal: bool,
+    update_checking: bool,
+    update_downloading: bool,
+    update_downloaded: u64,
+    update_total: u64,
+    update_status_text: Option<String>,
+    available_update: Option<RemoteRelease>,
+    update_rx: Option<Receiver<UpdateEvent>>,
 
     // 单选 / 下拉状态（与 HBuilderX 打包弹窗一致）
     cert_mode: CertMode,
@@ -286,6 +300,9 @@ impl PackerApp {
             },
         );
 
+        let show_changelog_modal =
+            config.last_seen_changelog_version.trim() != CURRENT_RELEASE.version;
+
         let mut app = Self {
             cert_mode: profile.signing.cert_mode,
             package_type: profile.package_type,
@@ -299,6 +316,14 @@ impl PackerApp {
             manifest_info,
             show_env_settings: false,
             show_advanced_override: false,
+            show_changelog_modal,
+            update_checking: false,
+            update_downloading: false,
+            update_downloaded: 0,
+            update_total: 0,
+            update_status_text: None,
+            available_update: None,
+            update_rx: None,
             is_busy: false,
             dialog_open: false,
             task_started_at: None,
@@ -326,6 +351,7 @@ impl PackerApp {
             override_splash_input,
         };
         app.spawn_async_env_check(window, cx);
+        app.start_update_check(false, window, cx);
         app
     }
 
@@ -1061,6 +1087,636 @@ impl PackerApp {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.status_message = "已复制全部日志".to_string();
         cx.notify();
+    }
+
+    fn open_changelog_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_changelog_modal = true;
+        cx.notify();
+    }
+
+    fn close_changelog_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_changelog_modal = false;
+        if self.config.last_seen_changelog_version.trim() != CURRENT_RELEASE.version {
+            self.config.last_seen_changelog_version = CURRENT_RELEASE.version.to_string();
+            let _ = self.config.save();
+        }
+        cx.notify();
+    }
+
+    fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = Command::new("xdg-open").arg(url).spawn();
+        }
+        self.append_log(format!("已打开链接：{url}"));
+        cx.notify();
+    }
+
+    fn start_update_check(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status_text = Some("正在检查 GitHub 最新版本...".to_string());
+        }
+        let (tx, rx) = mpsc::channel::<UpdateEvent>();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = check_latest_release().map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::CheckDone(res));
+        });
+        self.ensure_update_poller(window, cx);
+        cx.notify();
+    }
+
+    fn start_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(release) = self.available_update.clone() else {
+            return;
+        };
+        let Some(asset) = release.exe_asset.clone() else {
+            self.open_external_url(&release.html_url, cx);
+            return;
+        };
+
+        self.update_downloading = true;
+        self.update_downloaded = 0;
+        self.update_total = asset.size;
+        self.update_status_text = Some(format!("正在下载 {} ...", asset.name));
+        self.append_log(format!("开始下载更新包：{} ({})", asset.name, format_bytes(asset.size)));
+
+        let (tx, rx) = mpsc::channel::<UpdateEvent>();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = download_release_asset(&asset, &tx).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::DownloadFinished(res));
+        });
+        self.ensure_update_poller(window, cx);
+        cx.notify();
+    }
+
+    fn ensure_update_poller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak_self = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let mut keep_polling = true;
+                    let _ = cx.update(|_window, cx| {
+                        let Some(entity) = weak_self.upgrade() else {
+                            keep_polling = false;
+                            return;
+                        };
+                        entity.update(cx, |this, cx| {
+                            let mut finished = false;
+                            let events: Vec<UpdateEvent> = if let Some(rx) = this.update_rx.as_ref()
+                            {
+                                let mut drained = Vec::new();
+                                while let Ok(ev) = rx.try_recv() {
+                                    drained.push(ev);
+                                }
+                                drained
+                            } else {
+                                keep_polling = false;
+                                Vec::new()
+                            };
+                            for ev in events {
+                                match ev {
+                                    UpdateEvent::CheckDone(res) => {
+                                        this.update_checking = false;
+                                        finished = true;
+                                        match res {
+                                            Ok(UpdateCheckResult::UpdateAvailable(remote)) => {
+                                                let msg = format!(
+                                                    "发现新版本 v{}（当前 v{}）",
+                                                    remote.version, APP_VERSION
+                                                );
+                                                this.append_log(msg.clone());
+                                                this.update_status_text = Some(msg);
+                                                this.available_update = Some(remote);
+                                                this.show_changelog_modal = true;
+                                            }
+                                            Ok(UpdateCheckResult::UpToDate { note, .. }) => {
+                                                this.available_update = None;
+                                                if this.show_changelog_modal {
+                                                    this.update_status_text = Some(note);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let msg = format!("检查更新失败：{err}");
+                                                this.append_log(msg.clone());
+                                                if this.show_changelog_modal {
+                                                    this.update_status_text = Some(msg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    UpdateEvent::DownloadProgress { downloaded, total } => {
+                                        this.update_downloaded = downloaded;
+                                        if total > 0 {
+                                            this.update_total = total;
+                                        }
+                                    }
+                                    UpdateEvent::DownloadFinished(res) => {
+                                        this.update_downloading = false;
+                                        finished = true;
+                                        match res {
+                                            Ok(downloaded_path) => {
+                                                this.append_log(format!(
+                                                    "更新包下载完成：{}，准备替换并重启...",
+                                                    downloaded_path.display()
+                                                ));
+                                                match apply_update_and_restart(&downloaded_path) {
+                                                    Ok(()) => {
+                                                        std::process::exit(0);
+                                                    }
+                                                    Err(err) => {
+                                                        let msg = format!(
+                                                            "自动替换失败：{err}（可手动下载替换）"
+                                                        );
+                                                        this.append_log(msg.clone());
+                                                        this.update_status_text = Some(msg);
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let msg = format!("下载更新失败：{err}");
+                                                this.append_log(msg.clone());
+                                                this.update_status_text = Some(msg);
+                                            }
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            }
+                            if finished {
+                                this.update_rx = None;
+                                keep_polling = false;
+                            }
+                        });
+                    });
+                    if !keep_polling {
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
+
+    fn render_changelog_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let release = &CURRENT_RELEASE;
+        let remote = self.available_update.as_ref();
+        let icon_path = app_base_dir().join("assets").join("app-icon.png");
+        let has_icon_file = icon_path.exists();
+
+        let header_icon = if has_icon_file {
+            div()
+                .size(px(40.0))
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .border_1()
+                .border_color(rgb(0xe5e7eb))
+                .child(img(icon_path).size_full())
+        } else {
+            div()
+                .size(px(40.0))
+                .rounded(px(10.0))
+                .flex_shrink_0()
+                .bg(rgb(0x0f172a))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xffffff))
+                .child("HB")
+        };
+
+        let (header_title, header_sub) = if let Some(r) = remote {
+            (
+                format!("{APP_NAME} 发现新版本 {}", r.version),
+                format!(
+                    "当前版本 v{APP_VERSION}{}",
+                    if r.published_at.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {} 发布", r.published_at)
+                    }
+                ),
+            )
+        } else {
+            (
+                format!("{APP_NAME} {} 的更新内容", release.version),
+                format!("{} 发布", release.released_at),
+            )
+        };
+
+        let mut body = v_flex().w_full().gap(px(14.0));
+
+        if let Some(r) = remote {
+            // 新版本提示横幅
+            let asset_hint = if let Some(asset) = &r.exe_asset {
+                format!(
+                    "已找到更新包 {}（{}），点击右下角按钮将自动下载、替换并重启应用。",
+                    asset.name,
+                    format_bytes(asset.size)
+                )
+            } else {
+                "当前 Release 未包含 .exe 资产，请点击右下角前往 GitHub 下载页面手动更新。"
+                    .to_string()
+            };
+            body = body.child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0xecfdf3))
+                    .border_1()
+                    .border_color(rgb(0xbbf7d0))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(rgb(0x166534))
+                    .child(asset_hint),
+            );
+
+            // 下载进度条
+            if self.update_downloading {
+                let pct = if self.update_total > 0 {
+                    ((self.update_downloaded as f64 / self.update_total as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let bar_text = if self.update_total > 0 {
+                    format!(
+                        "正在下载：{:.0}%  ({} / {})",
+                        pct,
+                        format_bytes(self.update_downloaded),
+                        format_bytes(self.update_total)
+                    )
+                } else {
+                    format!("正在下载：{}", format_bytes(self.update_downloaded))
+                };
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.0))
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(0xe5e7eb))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0x111827))
+                                .child(bar_text),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(8.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(0xe5e7eb))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative((pct as f32 / 100.0).max(0.02)))
+                                        .bg(rgb(0x0f766e)),
+                                ),
+                        ),
+                );
+            }
+
+            // 远端 Release 说明卡片
+            let lines = parse_release_body_lines(&r.body);
+            if !lines.is_empty() {
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(8.0))
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(0xe5e7eb))
+                        .when(!r.title.trim().is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x111827))
+                                    .child(r.title.clone()),
+                            )
+                        })
+                        .children(lines.into_iter().map(|line| {
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(rgb(0x374151))
+                                .child(format!("• {line}"))
+                        })),
+                );
+            }
+        } else {
+            // 顶部摘要段落
+            let mut summary_col = v_flex().w_full().gap(px(8.0));
+            for paragraph in release.summaries {
+                summary_col = summary_col.child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .text_color(rgb(0x374151))
+                        .child(*paragraph),
+                );
+            }
+            body = body.child(summary_col);
+
+            // 分类区块（徽章 + 2列卡片网格）
+            for section in release.sections {
+                let kind = section.kind;
+                let badge = h_flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .bg(rgb(kind.badge_bg()))
+                    .border_1()
+                    .border_color(rgb(kind.badge_border()))
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(kind.dot_color())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(kind.badge_text()))
+                            .child(kind.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(kind.badge_text()))
+                            .child(section.items.len().to_string()),
+                    );
+
+                let mut grid = v_flex().w_full().gap(px(10.0));
+                for pair in section.items.chunks(2) {
+                    let mut row = h_flex().w_full().gap(px(10.0)).items_stretch();
+                    for item in pair {
+                        let mut desc = item.description.to_string();
+                        if let Some(tag) = item.ref_tag {
+                            desc.push_str(&format!(" ({tag})"));
+                        }
+                        row = row.child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(5.0))
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(0xffffff))
+                                .border_1()
+                                .border_color(rgb(0xe5e7eb))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x111827))
+                                        .child(item.title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(0x4b5563))
+                                        .child(desc),
+                                ),
+                        );
+                    }
+                    if pair.len() == 1 {
+                        row = row.child(div().flex_1().min_w(px(0.0)));
+                    }
+                    grid = grid.child(row);
+                }
+
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(10.0))
+                        .child(h_flex().child(badge))
+                        .child(grid),
+                );
+            }
+        }
+
+        if let Some(status) = self.update_status_text.as_deref()
+            && !self.update_downloading
+        {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0xf3f4f6))
+                    .text_size(px(12.0))
+                    .text_color(rgb(0x4b5563))
+                    .child(status.to_string()),
+            );
+        }
+
+        let github_target = remote
+            .map(|r| r.html_url.clone())
+            .unwrap_or_else(|| GITHUB_REPO_URL.to_string());
+        let has_exe_asset = remote.and_then(|r| r.exe_asset.as_ref()).is_some();
+
+        // 全屏半透明遮罩 + 居中弹窗
+        div()
+            .id("changelog-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000059))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .occlude()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if !this.update_downloading {
+                        this.close_changelog_modal(cx);
+                    }
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("changelog-dialog")
+                    .w_full()
+                    .max_w(px(640.0))
+                    .max_h(px(640.0))
+                    .bg(rgb(0xffffff))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(0xe5e7eb))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // 弹窗头部
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(20.0))
+                            .py(px(16.0))
+                            .bg(rgb(0xffffff))
+                            .border_b_1()
+                            .border_color(rgb(0xf3f4f6))
+                            .child(header_icon)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0x111827))
+                                            .child(header_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(0x6b7280))
+                                            .child(header_sub),
+                                    ),
+                            ),
+                    )
+                    // 可滚动正文
+                    .child(
+                        div()
+                            .id("changelog-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .bg(rgb(0xf9fafb))
+                            .px(px(20.0))
+                            .py(px(16.0))
+                            .child(body),
+                    )
+                    // 弹窗底部操作栏
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(20.0))
+                            .py(px(12.0))
+                            .bg(rgb(0xffffff))
+                            .border_t_1()
+                            .border_color(rgb(0xe5e7eb))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("changelog-github-link")
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .hover(|s| s.bg(rgb(0xf3f4f6)))
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x374151))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_external_url(&github_target, cx);
+                                            }))
+                                            .child("在 GitHub 上查看 ↗"),
+                                    )
+                                    .child(
+                                        Button::new("changelog-check-update-btn")
+                                            .small()
+                                            .label(if self.update_checking {
+                                                "检查中..."
+                                            } else {
+                                                "检查更新"
+                                            })
+                                            .disabled(
+                                                self.update_checking || self.update_downloading,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.start_update_check(true, window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(remote.is_some(), |row| {
+                                        row.child(
+                                            Button::new("changelog-later-btn")
+                                                .label("稍后")
+                                                .disabled(self.update_downloading)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_changelog_modal(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("changelog-update-now-btn")
+                                                .primary()
+                                                .label(if self.update_downloading {
+                                                    "下载中..."
+                                                } else if has_exe_asset {
+                                                    "立即下载并更新"
+                                                } else {
+                                                    "前往下载页"
+                                                })
+                                                .disabled(self.update_downloading)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.start_update_download(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(remote.is_none(), |row| {
+                                        row.child(
+                                            Button::new("changelog-close-btn")
+                                                .primary()
+                                                .label("关闭")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_changelog_modal(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
     }
 
     fn render_env_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2060,35 +2716,85 @@ impl Render for PackerApp {
             "HBuilderX 极简本地打包工具".to_string()
         };
 
+        let has_unread_changelog =
+            self.config.last_seen_changelog_version.trim() != CURRENT_RELEASE.version
+                || self.available_update.is_some();
+        let version_badge_label = if let Some(remote) = &self.available_update {
+            format!("发现新版本 v{}", remote.version)
+        } else {
+            format!("v{APP_VERSION} 更新内容")
+        };
+
         div()
-            .id("main-scroll")
+            .relative()
             .size_full()
-            .overflow_y_scroll()
-            .bg(rgb(0xf5f6f8))
-            .p(px(16.0))
             .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(12.0))
-                    // 标题栏
+                div()
+                    .id("main-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .bg(rgb(0xf5f6f8))
+                    .p(px(16.0))
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_baseline()
+                        v_flex()
+                            .w_full()
+                            .gap(px(12.0))
+                            // 标题栏
                             .child(
-                                div()
-                                    .text_size(px(18.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0x111827))
-                                    .child(project_title),
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(18.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x111827))
+                                            .child(project_title),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(0x6b7280))
+                                                    .child("Android (apk包) · 本地离线打包"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("open-changelog-btn")
+                                                    .cursor_pointer()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(0xffffff))
+                                                    .border_1()
+                                                    .border_color(rgb(0xe5e7eb))
+                                                    .hover(|s| s.bg(rgb(0xf3f4f6)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_changelog_modal(cx);
+                                                    }))
+                                                    .when(has_unread_changelog, |b| {
+                                                        b.child(
+                                                            div()
+                                                                .size(px(6.0))
+                                                                .rounded(px(999.0))
+                                                                .bg(rgb(0x16a34a)),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(0x374151))
+                                                            .child(version_badge_label),
+                                                    ),
+                                            ),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0x6b7280))
-                                    .child("Android (apk包) · 本地离线打包"),
-                            ),
-                    )
                     // 顶部：离线打包环境设置（折叠）
                     .child(self.render_env_card(cx))
                     // 首次未初始化模板时的醒目一键引导条
@@ -2160,6 +2866,10 @@ impl Render for PackerApp {
                     .child(self.render_footer_bar(cx))
                     // 实时执行日志
                     .child(self.render_log_card(cx)),
+            ),
             )
+            .when(self.show_changelog_modal, |root| {
+                root.child(self.render_changelog_modal(cx))
+            })
     }
 }

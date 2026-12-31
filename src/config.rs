@@ -547,6 +547,8 @@ pub struct AppConfig {
     pub profiles: Vec<ProjectProfile>,
     /// 首次运行时是否已在桌面创建快捷方式
     pub desktop_shortcut_created: bool,
+    /// 已看过的更新内容版本号（与当前版本不一致时启动自动弹出）
+    pub last_seen_changelog_version: String,
 }
 
 impl Default for AppConfig {
@@ -556,6 +558,7 @@ impl Default for AppConfig {
             active_profile_index: 0,
             profiles: vec![ProjectProfile::default()],
             desktop_shortcut_created: false,
+            last_seen_changelog_version: String::new(),
         }
     }
 }

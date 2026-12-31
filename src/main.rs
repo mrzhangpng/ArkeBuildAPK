@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod changelog;
 mod config;
 mod env_check;
 mod packer;
 mod shortcut;
 mod splash;
 mod ui;
+mod updater;
 
 use chrono::Local;
 use gpui::{App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size};

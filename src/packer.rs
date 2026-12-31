@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Local;
 use image::imageops::FilterType;
 use regex::Regex;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -458,6 +459,41 @@ pub fn run_pack(
         log(format!(
             "已同步更新 AndroidManifest.xml 中的包名与版本配置 -> {package_name}"
         ));
+    }
+
+    let perm_entries = collect_manifest_permissions(&project_dir, &target_www)?;
+    let synced_perms = sync_manifest_permissions(&manifest_xml, &perm_entries)?;
+    if synced_perms > 0 {
+        let highlights: Vec<&str> = perm_entries
+            .iter()
+            .filter(|e| e.tag == "uses-permission")
+            .filter_map(|e| e.name.strip_prefix("android.permission."))
+            .filter(|short| {
+                matches!(
+                    *short,
+                    "CAMERA"
+                        | "FLASHLIGHT"
+                        | "BLUETOOTH"
+                        | "BLUETOOTH_ADMIN"
+                        | "BLUETOOTH_SCAN"
+                        | "BLUETOOTH_CONNECT"
+                        | "ACCESS_FINE_LOCATION"
+                        | "ACCESS_COARSE_LOCATION"
+                        | "USE_FINGERPRINT"
+                        | "RECORD_AUDIO"
+                )
+            })
+            .collect();
+        if highlights.is_empty() {
+            log(format!(
+                "已同步 {synced_perms} 项 Android 权限/特性到 AndroidManifest.xml"
+            ));
+        } else {
+            log(format!(
+                "已同步 {synced_perms} 项 Android 权限/特性到 AndroidManifest.xml（含 {}）",
+                highlights.join(", ")
+            ));
+        }
     }
 
     let moved_java = migrate_template_java_packages(&app_module, &package_name, &old_pkg_refs, &mut log)?;
@@ -1134,6 +1170,300 @@ fn update_manifest_metadata(
     }
 }
 
+const MANIFEST_PERMS_START: &str = "<!-- >>> HBX_PACKER_PERMISSIONS_START -->";
+const MANIFEST_PERMS_END: &str = "<!-- <<< HBX_PACKER_PERMISSIONS_END -->";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestEntry {
+    tag: String,
+    name: String,
+    xml_line: String,
+}
+
+fn parse_manifest_permission_entry(raw: &str) -> Option<ManifestEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let re_tag = Regex::new(
+        r#"<(uses-permission-sdk-23|uses-permission|uses-feature)\b([^>]*?)/?>"#,
+    )
+    .ok()?;
+    let caps = re_tag.captures(trimmed)?;
+    let tag = caps.get(1)?.as_str().to_string();
+    let attrs_raw = caps.get(2)?.as_str();
+
+    let re_attr =
+        Regex::new(r#"([a-zA-Z_][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).ok()?;
+    let mut name = String::new();
+    let mut attrs: Vec<String> = Vec::new();
+    for attr_cap in re_attr.captures_iter(attrs_raw) {
+        let key = attr_cap.get(1)?.as_str();
+        let val = attr_cap
+            .get(2)
+            .or_else(|| attr_cap.get(3))
+            .map(|m| m.as_str().trim())
+            .unwrap_or("");
+        if val.is_empty() {
+            continue;
+        }
+        if key == "android:name" {
+            name = val.to_string();
+        }
+        attrs.push(format!(r#"{key}="{val}""#));
+    }
+
+    if name.is_empty() {
+        return None;
+    }
+
+    let xml_line = format!("<{tag} {} />", attrs.join(" "));
+    Some(ManifestEntry {
+        tag,
+        name,
+        xml_line,
+    })
+}
+
+fn push_unique_manifest_entry(
+    raw: &str,
+    out: &mut Vec<ManifestEntry>,
+    seen: &mut HashSet<(String, String)>,
+) {
+    if let Some(entry) = parse_manifest_permission_entry(raw) {
+        let key = (entry.tag.clone(), entry.name.clone());
+        if seen.insert(key) {
+            out.push(entry);
+        }
+    }
+}
+
+fn read_manifest_json_permissions(
+    manifest_path: &Path,
+    explicit_raw: &mut Vec<String>,
+    enabled_modules: &mut HashSet<String>,
+) {
+    if !manifest_path.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return;
+    };
+    let cleaned = crate::config::strip_json_comments(&raw);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        return;
+    };
+
+    for ptr in [
+        "/plus/distribute/google/permissions",
+        "/app-plus/distribute/android/permissions",
+    ] {
+        if let Some(arr) = val.pointer(ptr).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    explicit_raw.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    for ptr in ["/permissions", "/app-plus/modules", "/plus/modules"] {
+        if let Some(obj) = val.pointer(ptr).and_then(|v| v.as_object()) {
+            for k in obj.keys() {
+                enabled_modules.insert(k.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+fn collect_manifest_permissions(
+    project_dir: &Path,
+    target_www: &Path,
+) -> Result<Vec<ManifestEntry>> {
+    let mut explicit_raw: Vec<String> = Vec::new();
+    let mut enabled_modules: HashSet<String> = HashSet::new();
+
+    // 1. 编译后前端资源 www/manifest.json（真源，覆盖自定义资源目录场景）
+    read_manifest_json_permissions(
+        &target_www.join("manifest.json"),
+        &mut explicit_raw,
+        &mut enabled_modules,
+    );
+
+    // 2. 项目源码目录 src/manifest.json 与 manifest.json（补全构建产物可能精简的声明）
+    if project_dir.exists() {
+        for rel in [
+            PathBuf::from("src").join("manifest.json"),
+            PathBuf::from("manifest.json"),
+        ] {
+            read_manifest_json_permissions(
+                &project_dir.join(rel),
+                &mut explicit_raw,
+                &mut enabled_modules,
+            );
+        }
+    }
+
+    // 3. 原生插件 package.json 中的 Android 权限
+    let plugins_dir = target_www.join("nativeplugins");
+    if plugins_dir.is_dir() {
+        for entry in fs::read_dir(&plugins_dir)?.flatten() {
+            let pkg_json = entry.path().join("package.json");
+            if !pkg_json.is_file() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&pkg_json) {
+                let cleaned = crate::config::strip_json_comments(&raw);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+                    if let Some(arr) = val
+                        .pointer("/_dp_nativeplugin/android/permissions")
+                        .and_then(|v| v.as_array())
+                    {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                explicit_raw.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entries: Vec<ManifestEntry> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for raw in &explicit_raw {
+        push_unique_manifest_entry(raw, &mut entries, &mut seen);
+    }
+
+    // 4. 根据启用的模块补齐必要的基础权限（防止 manifest 未手动勾选时遗漏）
+    let mut module_fallbacks: Vec<&str> = Vec::new();
+    if enabled_modules.contains("barcode") || enabled_modules.contains("camera") {
+        module_fallbacks.extend([
+            r#"<uses-permission android:name="android.permission.CAMERA" />"#,
+            r#"<uses-permission android:name="android.permission.FLASHLIGHT" />"#,
+            r#"<uses-permission android:name="android.permission.VIBRATE" />"#,
+            r#"<uses-feature android:name="android.hardware.camera" />"#,
+            r#"<uses-feature android:name="android.hardware.camera.autofocus" />"#,
+        ]);
+    }
+    if enabled_modules.contains("bluetooth") {
+        module_fallbacks.extend([
+            r#"<uses-permission android:name="android.permission.BLUETOOTH" />"#,
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />"#,
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />"#,
+            r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#,
+            r#"<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />"#,
+            r#"<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />"#,
+        ]);
+    }
+    if enabled_modules.contains("fingerprint") {
+        module_fallbacks.push(
+            r#"<uses-permission android:name="android.permission.USE_FINGERPRINT" />"#,
+        );
+    }
+
+    for raw in module_fallbacks {
+        push_unique_manifest_entry(raw, &mut entries, &mut seen);
+    }
+
+    Ok(entries)
+}
+
+fn sync_manifest_permissions(manifest_xml: &Path, entries: &[ManifestEntry]) -> Result<usize> {
+    if !manifest_xml.exists() {
+        return Ok(0);
+    }
+    let original = fs::read_to_string(manifest_xml)?;
+    let nl = if original.contains("\r\n") { "\r\n" } else { "\n" };
+
+    // 1. 移除旧的托管权限区块（保证跨项目切换与重复打包幂等）
+    let mut cleaned = original.clone();
+    if let (Some(s), Some(e)) = (
+        cleaned.find(MANIFEST_PERMS_START),
+        cleaned.find(MANIFEST_PERMS_END),
+    ) {
+        if e >= s {
+            let mut remove_start = s;
+            while remove_start > 0 {
+                let prev = cleaned.as_bytes()[remove_start - 1];
+                if prev == b' ' || prev == b'\t' {
+                    remove_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut remove_end = e + MANIFEST_PERMS_END.len();
+            if cleaned[remove_end..].starts_with("\r\n") {
+                remove_end += 2;
+            } else if cleaned[remove_end..].starts_with('\n') {
+                remove_end += 1;
+            }
+            if cleaned[remove_end..].starts_with("\r\n") {
+                remove_end += 2;
+            } else if cleaned[remove_end..].starts_with('\n') {
+                remove_end += 1;
+            }
+            cleaned.replace_range(remove_start..remove_end, "");
+        }
+    }
+
+    // 2. 扫描托管区块之外已存在的权限（忽略 XML 注释），避免重复声明
+    let re_comment = Regex::new(r#"(?s)<!--.*?-->"#)?;
+    let uncommented = re_comment.replace_all(&cleaned, "");
+    let re_existing = Regex::new(
+        r#"<(uses-permission-sdk-23|uses-permission|uses-feature)\b[^>]*\bandroid:name\s*=\s*(?:"([^"]+)"|'([^']+)')"#,
+    )?;
+    let mut existing: HashSet<(String, String)> = HashSet::new();
+    for cap in re_existing.captures_iter(&uncommented) {
+        let tag = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let name = cap
+            .get(2)
+            .or_else(|| cap.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        if !tag.is_empty() && !name.is_empty() {
+            existing.insert((tag.to_string(), name.to_string()));
+        }
+    }
+
+    let to_insert: Vec<&ManifestEntry> = entries
+        .iter()
+        .filter(|e| !existing.contains(&(e.tag.clone(), e.name.clone())))
+        .collect();
+
+    let updated = if to_insert.is_empty() {
+        cleaned
+    } else {
+        let mut block = String::new();
+        block.push_str(&format!("    {MANIFEST_PERMS_START}{nl}"));
+        for item in &to_insert {
+            block.push_str(&format!("    {}{nl}", item.xml_line));
+        }
+        block.push_str(&format!("    {MANIFEST_PERMS_END}{nl}{nl}"));
+
+        let re_app = Regex::new(r#"(?m)^([ \t]*<application\b)"#)?;
+        let re_close = Regex::new(r#"(?m)^([ \t]*</manifest>)"#)?;
+        if let Some(m) = re_app.find(&cleaned) {
+            let mut next = cleaned.clone();
+            next.insert_str(m.start(), &block);
+            next
+        } else if let Some(m) = re_close.find(&cleaned) {
+            let mut next = cleaned.clone();
+            next.insert_str(m.start(), &block);
+            next
+        } else {
+            cleaned
+        }
+    };
+
+    if updated != original {
+        fs::write(manifest_xml, updated)?;
+    }
+    Ok(to_insert.len())
+}
+
 fn migrate_template_java_packages(
     app_module: &Path,
     new_package: &str,
@@ -1785,6 +2115,113 @@ mod tests {
         assert!(!java_wx.exists());
         let new_java_txt = fs::read_to_string(&new_java).unwrap();
         assert!(new_java_txt.contains("package uni.UNI3042F00.wxapi;"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collects_and_syncs_manifest_permissions_idempotently() {
+        let root = std::env::temp_dir().join(format!(
+            "hbx_packer_perms_test_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_millis()
+        ));
+        let proj = root.join("proj");
+        let www = root.join("www");
+        let plugin_dir = www.join("nativeplugins").join("demo-plugin");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        fs::write(
+            www.join("manifest.json"),
+            r#"{
+                "permissions": {
+                    "Barcode": {},
+                    "Bluetooth": {},
+                    "Fingerprint": {}
+                },
+                "plus": {
+                    "distribute": {
+                        "google": {
+                            "permissions": [
+                                "<uses-permission android:name=\"android.permission.CAMERA\"/>",
+                                "<uses-feature android:name=\"android.hardware.camera\"/>",
+                                "<uses-permission android:name=\"android.permission.BLUETOOTH\"/>",
+                                "<uses-permission android:name=\"android.permission.BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\"/>"
+                            ]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            plugin_dir.join("package.json"),
+            r#"{
+                "_dp_nativeplugin": {
+                    "android": {
+                        "permissions": [
+                            " <uses-permission android:name='android.permission.READ_EXTERNAL_STORAGE'/> ",
+                            "<uses-permission android:name='android.permission.CAMERA'/>"
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let entries = collect_manifest_permissions(&proj, &www).unwrap();
+        assert!(entries.iter().any(|e| e.name == "android.permission.CAMERA"));
+        assert!(entries.iter().any(|e| e.name == "android.permission.FLASHLIGHT"));
+        assert!(entries.iter().any(|e| e.name == "android.permission.BLUETOOTH_CONNECT"));
+        assert!(entries.iter().any(|e| e.name == "android.permission.USE_FINGERPRINT"));
+        assert!(entries.iter().any(|e| e.name == "android.permission.READ_EXTERNAL_STORAGE"));
+        // 显式声明带额外属性时应优先保留
+        let scan_entry = entries
+            .iter()
+            .find(|e| e.name == "android.permission.BLUETOOTH_SCAN")
+            .unwrap();
+        assert!(scan_entry.xml_line.contains(r#"android:usesPermissionFlags="neverForLocation""#));
+        // CAMERA 不重复
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.tag == "uses-permission" && e.name == "android.permission.CAMERA")
+                .count(),
+            1
+        );
+
+        let manifest_xml = root.join("AndroidManifest.xml");
+        fs::write(
+            &manifest_xml,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\r\n    <uses-permission android:name=\"android.permission.INTERNET\" />\r\n    <!-- <uses-permission android:name=\"android.permission.CAMERA\" /> -->\r\n    <application android:label=\"Demo\">\r\n    </application>\r\n</manifest>",
+        )
+        .unwrap();
+
+        let synced = sync_manifest_permissions(&manifest_xml, &entries).unwrap();
+        assert!(synced >= 8);
+        let xml1 = fs::read_to_string(&manifest_xml).unwrap();
+        assert!(xml1.contains(MANIFEST_PERMS_START));
+        assert!(xml1.contains(r#"<uses-permission android:name="android.permission.CAMERA" />"#));
+        assert!(xml1.contains(r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#));
+        assert!(xml1.contains(r#"<uses-feature android:name="android.hardware.camera" />"#));
+        assert!(xml1.find(MANIFEST_PERMS_END).unwrap() < xml1.find("<application").unwrap());
+
+        // 幂等再执行一次，不应产生重复区块
+        sync_manifest_permissions(&manifest_xml, &entries).unwrap();
+        let xml2 = fs::read_to_string(&manifest_xml).unwrap();
+        assert_eq!(xml1, xml2);
+
+        // 切换项目权限后应替换旧权限而非累加
+        let only_vibrate = vec![parse_manifest_permission_entry(
+            r#"<uses-permission android:name="android.permission.VIBRATE" />"#,
+        )
+        .unwrap()];
+        sync_manifest_permissions(&manifest_xml, &only_vibrate).unwrap();
+        let xml3 = fs::read_to_string(&manifest_xml).unwrap();
+        assert!(xml3.contains(r#"<uses-permission android:name="android.permission.VIBRATE" />"#));
+        assert!(!xml3.contains(r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#));
 
         let _ = fs::remove_dir_all(&root);
     }
